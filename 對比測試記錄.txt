@@ -1,0 +1,370 @@
+========================================
+RVE-Lite 對比測試記錄（A/B 結果集中營）
+最後更新：2026-12-11
+App：%USERPROFILE%\Desktop\RVE lite
+（各版本修正紀錄 → 「更新日誌.md」／「已知問題與失敗實驗.txt」【FIX】節）
+========================================
+
+【使用規則】
+- 每次做對比實驗，結果一律寫入本檔（新增一節，唔改舊記錄）
+- 每個結果要標明：條件（片長／解像度／模型）、量度方法、數字
+- ⚠️ 量度方法要好緊：CUDA events 喺呢個 ROCm stack 捉唔到 MIOpen 工作
+  → 只有 wall-clock + torch.cuda.synchronize() 嘅數字可信（見「量測陷阱」節）
+
+========================================
+1. 引擎對比：native engine vs RVE 2.4.1 backend
+========================================
+條件：60 秒片（1485 源幀 → 2969 輸出幀）、B2 路線（RIFE 4.15-lite + APISR）、
+      libx265 faster crf18 10bit、wall-clock 量度
+
+    native engine（自己寫）   210.1s  → 70.7 ms/幀
+    RVE 2.4.1 backend         225.2s  → 75.8 ms/幀
+    → native 快 7%（0.93×）
+    輸出：native 61.91s / RVE 61.96s，兩者都 HEVC Main10 1440p
+
+備註：之前報「快 1.35–1.9×」係 30 秒短片嘅假象（啟動開銷佔比過大），已更正
+
+========================================
+2. 路線對比：A（修復+AniScale2S）vs B1（SPANPlus）vs B2（APISR）
+========================================
+條件：5 秒片（118 源幀 → 235 輸出幀）、RIFE 4.15-lite、wall-clock
+
+    A  修復 DeHalo+SPANGELION + AniScale2S   17.5s → 74.6 ms/幀
+    B1 SPANPlus V3（無修復）                 12.6s → 53.7 ms/幀（最快）
+    B2 APISR RRDB（無修復）                  16.4s → 69.7 ms/幀
+    全部輸出 4.90s / 235 幀 ✅
+
+用戶畫質評價：B2 明顯優於 A；B2 好過 B1；B1 本身冇鋸齒、B2 有鋸齒（要開邊緣 AA）
+顏色：A 路線有偏色（元兇 SPANGELION，G −4.7 / B −5.4）；B 路線正常
+
+========================================
+3. 放大模型速度對比（720p→1440p）
+========================================
+條件：5 秒片、118 幀、各自暖機、wall-clock（純放大階段）
+
+    AniScale2S      37.4 ms/幀
+    Ani4Kv2         37.2 ms/幀
+    SPANPlus V3     49.0 ms/幀（比 AniScale2S 慢 31%）
+    APISR RRDB      64.2 ms/幀（慢 72%）
+
+隔離微觀（單 model、wall-clock + synchronize、暖機後，2026-12-11 重測）：
+    APISR 2x RRDB 全模型           59.2 ms/幀 → 44.5 TFLOPS
+    RIFE 4.15-lite  720p   batch1   8.12 ms/對（= 4.06 ms/輸出幀）  ← 確認「~8ms/對」成立
+    RIFE 4.15-lite  720p   batch2   8.27 ms/對
+    RIFE 4.15-lite  720p   batch4   9.05 ms/對
+    RIFE 4.15-lite  1080p  batch1  17.97 ms/對（= 8.99 ms/幀）
+    RIFE 4.15-lite  1080p  batch4  20.77 ms/對
+    → batch 對 RIFE 無益處（略差）；注：單位係「一對」（2 幀輸入 → 1 中間幀）
+
+========================================
+4. GPU 效率基準（wall-clock，唔可以用 event）
+========================================
+    大型 GEMM 4096³（hipBLAS）        1.10 ms  → 124.4 TFLOPS ← 實際天花板
+    單 conv 64ch 3×3 @720p（MIOpen）  1.16 ms  →  58.8 TFLOPS
+    APISR 2x 整體                    59.2 ms  →  44.5 TFLOPS
+    結論：唔係時脈問題（GEMM 124 TFLOPS 正常）；conv 效率只有 GEMM 47%，
+          但 im2col+GEMM 喺同 shape 只有 29 TFLOPS（更差）→ 水位食唔到
+
+========================================
+5. RIFE 參數對比（720p、fp16）
+========================================
+    ensemble 關 vs 開：
+        速度  4.4s vs 6.2s（10 秒片 RIFE only）→ 關快 1.41×
+        畫質  逐像素平均差 0.19/255、最大 18/255 → 肉眼睇唔出
+        決定：預設關（UI 可開）
+    fast_mode 開 vs 關：59.2 → 40.7 fps（慢 31%）→ 負優化，永遠關
+    batch 1/2/4（RIFE 隔離重測 2026-12-11，wall-clock + sync，**ms／對**）：
+        720p   8.12 / 8.27 / 9.05
+        1080p 17.97 / 19.36 / 21.06
+        （舊量度以「每輸出幀」計：720p 6.6/6.8/7.0、1080p 13.1/14.6/15.2、4K 57.3/61.1/OOM）
+        → batch=1 已飽和，加大無用（4K batch4 爆 VRAM）
+        → 換算：720p 每輸出幀只 4.06 ms
+    dtype：fp16 最佳（bf16 慢 2.26×，且 VRAM 回到 fp32 級）
+
+========================================
+6. 編碼器對比（1440p 10-bit）
+    ★ 定案（2026-12-12，用戶決定）：libx265 + CRF 18 + preset faster
+      理由：同其他選項肉眼冇分別，但檔案最細（5.66 MB）、標籤正確、編碼 69 fps 遠超所需
+========================================
+    【av1_amf 速度級別實測（2026-12-12，1440p10、cqp18、769 幀、同一 master）】
+    -quality / -preset 四級：
+        auto(-1)           420 fps   9.92 MB
+        balanced(70)       425 fps   9.92 MB
+        speed(100)         432 fps   9.96 MB   ← 最快（同 auto 只差 3%）
+        quality(30)        173 fps   9.86 MB
+        high_quality(0)     57 fps   9.66 MB   ← 慢 7.6×，檔案只細 3%
+    -usage 模式（quality 預設）：
+        transcoding(0)     419 fps   9.92 MB
+        ultralowlatency(2) 431 fps   9.60 MB   ← 又快又細（已設為 App 預設）
+        lowlatency_hq(5)   173 fps   9.01 MB
+        high_quality(4)    ❌ 失敗（rc=3736644286，AMF 拒絕 cqp + 此 usage）
+    組合 / QP 調校：
+        ultralowlatency + speed(qp18)      426 fps   9.60 MB
+        ultralowlatency + high_quality(qp18) 57 fps  9.31 MB
+        ultralowlatency qp30               422 fps   6.53 MB
+        ultralowlatency qp34               435 fps   5.73 MB  ← 同 x265 crf18（5.66 MB）相若
+        lowlatency_hq qp30                 174 fps   6.25 MB
+    → 結論：AMF 嘅 quality 級別對「速度」差 7.6×，但對「檔案大小」只差 3%
+      （同 x265 唔同：x265 嘅 preset 直接影響大小）；要細檔要靠降 QP（要 qp≈34）
+      App 已將 av1_amf 預設設為 `-usage ultralowlatency`
+
+    【畫質對照：唔理檔案大小時應該點揀（2026-12-12，1440p10、SSIM/PSNR vs master）】
+        av1 speed qp18        425 fps |  9.60 MB | SSIM 0.999197 | PSNR 57.71
+        av1 balanced qp18     415 fps |  9.56 MB | SSIM 0.999198 | PSNR 57.70
+        av1 high_quality qp18  57 fps |  9.31 MB | SSIM 0.999194 | PSNR 57.74
+        av1 speed qp14        419 fps | 11.59 MB | SSIM 0.999272 | PSNR 58.24
+        av1 speed qp10        419 fps | 14.33 MB | SSIM 0.999290 | PSNR 58.38
+        av1 hq qp14            57 fps | 11.27 MB | SSIM 0.999267 | PSNR 58.24
+        x265 crf18 faster      69 fps |  5.66 MB | SSIM 0.999324 | PSNR 57.47
+        x265 crf14 faster      71 fps |  8.27 MB | SSIM 0.999662 | PSNR 60.82
+        x265 crf12 faster      65 fps |  9.80 MB | SSIM 0.999744 | PSNR 62.21
+        x265 crf12 medium      53 fps |  9.90 MB | SSIM 0.999782 | PSNR 62.92
+        x265 crf12 slow        23 fps | 10.43 MB | SSIM 0.999825 | PSNR 64.15  ← 實測最高畫質
+        x265 crf10 faster      70 fps | 11.39 MB | SSIM 0.999804 | PSNR 63.52
+        → **crf12 + slow（64.15 dB / 10.43 MB）已經勝過 crf10 + faster（63.52 / 11.39 MB）**
+          → x265 preset 對畫質嘅貢獻大過單純降 CRF；而且 encoder 唔在關鍵路徑，慢都無成本
+          （要留意 margin：pipeline 需要 ≥13.9 fps，crf12 slow = 23 fps → 1.65× 餘量仍安全）
+        → av1_amf 嘅 -quality 級別對畫質 **零影響**（speed 0.999197 vs high_quality 0.999194）
+          → 揀 balanced / high_quality 只會慢 7.6×，畫質完全一樣（唔值得）
+        → av1_amf 降 QP 只換到少少（qp18→qp10：+0.7 dB，檔案 +49%）
+        → **同一檔案大小之下 x265 畫質明顯優於 av1_amf**（11.39MB crf10 = 63.5 dB
+          vs 11.59MB qp14 = 58.2 dB，差 ~5 dB）
+        → 唔理檔案大小嘅最佳選擇 = **libx265 + CRF 10–12**（畫質最高 + 標籤正確 +
+          速度 70 fps 遠超 pipeline 所需 ~14 fps → 端到端零成本）
+        註：參考 master 本身係 x265 crf10 編碼，x265 略有「主場優勢」；但 5 dB 差距明顯，
+            而且 av1 嘅 quality 級別完全幫唔到。
+
+    【CRF18 喺 2K 手機上夠唔夠？（2026-12-12，VMAF，1440p48 10-bit、32.05s）】
+        crf20 faster   4.60 MB  1.15 Mbps  1440p VMAF 95.95 | SSIM 0.997471
+        crf18 faster   5.66 MB  1.41 Mbps  1440p VMAF 96.37 | SSIM 0.998174   ← 現時預設
+        crf12 slow    10.43 MB  2.60 Mbps  1440p VMAF 97.34 | SSIM 0.999414
+        降採樣（模擬較細螢幕）：crf18 1080p VMAF 96.72 / 720p 97.02
+        判讀：VMAF「肉眼睇唔出」一般門檻 93–95；crf18 = 96.4 → 數字上足夠
+        注意：VMAF/SSIM 對「漸變帶狀（banding）」唔敏感，而 1.41 Mbps 對
+              1440p48 10-bit 偏低 → 動畫大平面／暗部仍有機會見到 banding
+              → 2K 螢幕建議留邊際：crf14（8.27 MB / 2.06 Mbps）或 crf12（10.43 MB / 2.60 Mbps）
+              成本為零（編碼唔在關鍵路徑，見下面 CRF12+slow 流水線實測）
+        另附視覺裁切圖（同一格、同一平坦區）：crop_mastercrf10.png / crop_crf18.png / crop_crf12.png
+
+    【av1_amf（2026-12-12 新增選項，1440p10、769 幀、同一 master 內容）】
+    純編碼吞吐（standalone）：
+        av1_amf cqp18      419 fps   ← 5.7× libx265
+        hevc_amf cqp18     429 fps
+        libx265 faster      74 fps
+    引擎端到端 A/B（同一 30 秒片、edge AA 0.6、連住跑）：
+        libx265 faster crf18   115.1s（74.9 ms/幀，13.5 fps）
+        av1_amf  cqp18         110.8s（72.1 ms/幀，13.9 fps）
+        → 差 3.7%（同一設定另一次單獨跑 122.9s → 跑與跑之間波動 ±10%）
+        → 結論：編碼本來與計算重疊，換 encoder **對總時間冇實質影響**
+    檔案大小（同一 master、1440p10）：
+        libx265 crf18 = 5.66 MB
+        av1_amf qp18 9.92 / qp22 8.62 / qp26 7.54 / qp30 6.77 / qp34 5.96 MB
+        hevc_amf qp18 4.72 / qp22 3.22 / qp26 2.10 MB
+        → AMF 嘅碼率控制較鬆：av1_amf 要 qp≈34 才追到 x265 crf18 嘅大小（畫質更低）
+    色彩標籤：av1_amf 輸出標成 `unknown/unknown/smpte2084`（HDR PQ）
+        → 加 -colorspace bt709 只修到一半（仍 smpte2084），encoder 自己覆寫 trc
+    穩定性：兩次引擎跑均冇 GPU fault（hevc_amf 之前會令驅動 TDR）
+
+    libx265 medium crf18    46.8 fps（轉檔測試）
+    libx265 faster crf18    68.0 fps
+    hevc_amf cqp22（開啟）  438 fps（快 9.4×，SSIM 0.997）
+    x265 preset faster vs ultrafast（實際 pipeline）：73.5 vs 73.0 ms/幀 → 冇分別
+        （編碼與計算重疊，永遠追得上）
+    【CRF12 + slow 會唔會拖慢流水線？（2026-12-12 實測，30 秒片、B2 + edge AA 0.6）】
+        crf18 faster（基準）  wall 114.3s | 1537 幀 @13.6 fps | up 101.9s
+        crf12 medium          wall 107.7s | 1537 幀 @14.3 fps | up 102.5s
+        crf12 slow            wall 107.7s | 1537 幀 @14.3 fps | up 101.6s
+        → 完全跟得上，零成本（107.7s 甚至比基準快 5.7%，屬跑與跑波動）
+        → 證據：引擎分項 `up` 幾乎一樣（101.6 vs 101.9s）＝GPU 計算端完全冇被搶
+        → 原因：x265 slow 本身 23 fps > 流水線產出 14.3 fps；編碼與計算重疊
+        → 唯一代價：CPU 用多咗（x265 thread pool）→ 同時用電腦時桌面卡嘅風險增加（CPU 側）
+        → 何時會追唔上：流水線產出升到 >23 fps（例如換更快 model / 唔用 APISR）
+        檔案（同一 30 秒片）：crf18 faster 12.9 MB ｜ crf12 slow 26.2 MB（你唔在乎大小）
+    AMF 在 pipeline 內：17.2–17.8s vs x265 17.6s → 冇優勢
+    AMF 額外問題：色彩標籤錯誤（塞 bt2020/smpte2084 HDR 落 SDR 片）、profile 只 Main
+    → 決定：預設 libx265；AMF 可選但唔建議
+
+========================================
+7. 段長對比（每段固定開銷）
+========================================
+    同一 10 秒片：1 段 41.6s vs 5 段 42.7s → 每段固定開銷 0.28s
+    → 段長對速度已無影響（native engine 每 job 只載一次模型）
+    → 只影響斷點粒度；預設 10 分鐘
+
+========================================
+8. 讓路 sleep 對比（B2 路線、60 秒片）
+========================================
+    yield = 2 ms   214.0s → 72.1 ms/幀 → 13.9 fps
+    yield = 0 ms   199.5s → 67.2 ms/幀 → 14.9 fps
+    → 設 0 快 6.8%（全集省 ~2.2 小時）；代價係桌面可能卡
+    → 決定：預設 0（UI 可調 0/1/2/4/8）
+
+========================================
+9. 邊緣反鋸齒（edge AA）成本
+========================================
+    B2 原版            69.5 ms/幀
+    B2 + AA 0.35/0.60  71.6 ms/幀（+2.1 ms，+3.0%）
+    B1 原版            54.4 ms/幀
+    B1 + AA 0.45       56.1 ms/幀（+1.7 ms，+3.1%）
+    效果：用戶確認 0.60 對 APISR 有效（鋸齒收斂）；B1 唔需要
+    → 決定：預設 edge_aa 0.6（配合 B2）
+
+========================================
+10. 其他已排除方案（詳見「已知問題與失敗實驗.txt」）
+========================================
+    fp8 conv（PyTorch 未接線）、SWMMAC 稀疏（MIOpen 零 kernel）、
+    MIGraphX/ORT-MIGraphX（15.31–15.48 vs 16.45 fps）、WSL2+ROCm 10.x（kernel launch 失敗）、
+    stage batching（MIOpen 快取失效 → 30 分鐘零進展）、
+    RIFE-only batching（無增益）、channels_last／graph capture／TunableOp（±0–1%）、
+    torch.compile（Windows 冇 Triton）、tilesize（更慢）
+
+========================================
+11. B1 / B2 逐階段明細（每輸出幀，720p24 → 1440p48）
+========================================
+方法：逐階段 wall-clock + torch.cuda.synchronize()（每階段獨立 process，
+      20 對預熱，避免 MIOpen 一次性調優污染；缺點係 sync 令 pipeline 無重疊 → 略高於實跑）
+
+[B2 = RIFE 4.15-lite + APISR RRDB]        112 輸出幀實測
+    H2D 拷貝（源幀上 GPU）      0.49 ms   0.7%
+    RIFE 4.15-lite（插幀）      5.18 ms   7.0%
+    edge AA 0.60（邊緣反鋸齒）  0.95 ms   1.3%
+    放大 APISR RRDB（GPU）     63.73 ms  85.9%   ← 樽頸
+    D2H + RGB 轉換              3.83 ms   5.2%
+    ────────────────────────────────────────
+    合計                       74.18 ms/幀
+    推算：17.8 分鐘／5 分鐘段｜85 分鐘／集（24 分鐘）｜33.8 小時（全集 9.5h）
+
+[B1 = RIFE 4.15-lite + SPANPlus V3]       112 輸出幀實測
+    H2D 拷貝                    0.50 ms   0.9%
+    RIFE 4.15-lite              5.16 ms   9.0%
+    edge AA 0.60                0.97 ms   1.7%
+    放大 SPANPlus V3（GPU）    47.09 ms  81.8%   ← 樽頸
+    D2H + RGB 轉換              3.83 ms   6.7%
+    ────────────────────────────────────────
+    合計                       57.55 ms/幀
+    推算：13.8 分鐘／5 分鐘段｜66 分鐘／集｜26.2 小時（全集 9.5h）
+
+重疊 / 唔在關鍵路徑（kill 唔到時間）：
+    解碼讀檔（reader thread）      與計算完全重疊 → 關鍵路徑 ~0
+    x265 編碼（1440p10 crf18）     約 14.7 ms/幀 → 遠低於計算，永遠追得上
+    音軌 copy / remux              每段（10 分鐘）一次，秒級
+    分段切片 ffmpeg                每段一次（stream copy，~1 秒）；段長 0 = 唔切
+
+與實跑對照（同一 60 秒片、native engine、無 sync 打斷）：
+    B2  實跑 70.7 ms/幀（edge AA 關）｜加 AA 0.60 約 72.8 ms → 全集 ~32.3 小時
+    B1  實跑 53.7 ms/幀（edge AA 關）｜加 AA 0.60 約 55.7 ms → 全集 ~25 小時
+    → 逐階段表（74.2 / 57.6）比實跑高 3–5%：階段間 sync 令 GPU 管線出現氣泡，
+      實跑時 reader/compute/writer 三線程重疊抵銷咗（CPU dispatch 約 14 ms/幀 完全隱藏）
+
+結論：
+    1. 放大模型佔 82–86% → 換 model 係唯一有效槓桿（APISR 63.7 vs SPANPlus 47.1 ms）
+    2. RIFE + AA + 傳輸合共只 11%（B2）/ 17%（B1）→ 再優化呢部分最多省幾 %
+    3. 段長／編碼／切片已完全唔在關鍵路徑（見第 7、6 節）
+
+========================================
+12. 介面 / 設定相關修正（非效能，詳見「已知問題與失敗實驗.txt」【FIX】）
+========================================
+    FIX-6（v0.5.5）upscale 未開卻顯示／命名成放大 → 已修（effective_scale 以 toggle 為準）
+    FIX-5（v0.5.4）單段模式隱藏 Decompress / Denoise，只留 B1/B2 路線
+    FIX-1（v0.5.2）Stage 開／關無法保存 → use_<stage> 旗標
+    FIX-7（v0.5.13）按 Start 爆 Settings TypeError → 已修（_has() 兼容 dict/Settings）
+    → 呢啲修正唔影響第 1–11 節嘅速度數字（量度時都係直接指定模型）
+
+========================================
+【量測陷阱】（今日中過五次，以後要避免）
+========================================
+1. stage timer 冇 cuda.synchronize() → 數字不可信
+   （曾量到「修復 1.3ms」實際 32.8ms，時間全部歸入最後 block 嘅階段）
+2. 隔離測試要控制輸出幀數一致
+   （冇插幀組合只出 118 幀、有插幀出 235 幀 → 相減得出假「互動損耗 25%」）
+3. **CUDA events 捉唔到 MIOpen 工作**（跑喺另一條 stream）
+   → event-based 一律低估約 5 倍（曾量到 10.8ms「等效 243 TFLOPS」＝物理不可能）
+   → 一律用 wall-clock + torch.cuda.synchronize()
+4. per-stage 計時（rife/up）冇 synchronize 會**互相偷時間**（v0.5.3 已修）
+   （60 秒 A/B 曾報 rife 7.2s / up 190.4s；實際應為 rife ~12s / up ~185s）
+   → debug 模式下現已於每個 stage 前後 synchronize（_syncd）
+5. 短片段對比會被模型載入開銷污染
+   （30 秒片 vs 60 秒片：同一 A/B 由「快 1.9×」變「快 7%」）
+   → 引擎級對比至少用 60 秒片
+
+========================================
+13. MIGraphX fp16 vs torch fp16（Linux ROCm 10.1，upscale）
+========================================
+條件：AniScale2S，.venv101（torch 2.16.0+rocm10.1、MIGraphX 2.18.0），wall-clock + sync
+baseline = engine 真正行法（torch fp16，spandrel .half()），唔係 fp32
+
+    size      torch fp32   torch fp16    MIGraphX fp16   MIG/fp16     PSNR fp16   PSNR MIG
+    256×256   3.43 ms      1.46–1.47     1.77–2.03       1.21–1.38x   ~59 dB      ~63 dB
+    720p      52.86 ms     20.26–20.72   15.17–15.26     0.73–0.75x   ~59 dB      ~65 dB
+    → 交叉點 256–720p：256 MIGraphX 慢（1.2–1.4x），720p 快（0.73x，省 27%）
+    → 決定：MIGraphX fp16 係 video resolution（720p+）專用；小幀留 torch fp16
+
+720p levers（vs torch fp16 20.26 ms）：
+    fp16 baseline            15.26 ms（0.75x）
+    +Winograd                14.48 ms（0.71x ← 最佳）
+    +exhaustive              15.17 ms（0.75x，無用）
+    +fusion                  15.18 ms（0.75x，無用）
+    +Winograd+exhaustive     14.98 ms（0.74x，exhaustive 有害）
+    → Winograd 係唯一有用槓桿（720p ~5%）；exhaustive/fusion 唔採用
+    → migx_upscaler.py 自動 enable Winograd（MIGRAPHX_ENABLE_WINOGRAD=1）
+
+接入：engine.py render(use_migraphx=False)；MIGXUp wrapper（torch→ONNX→MIGraphX fp16，
+per-(H,W) cache，任何失敗 fallback torch fp16）。預設 False（安全）。
+
+========================================
+14. RIFE 4.15-lite vs 4.25-lite（Linux，synthetic translation proxy）
+========================================
+條件：gradient+noise 720p，B = A translation (dy=16,dx=32)，expected mid = (dy=8,dx=16)，
+fp16 autocast，fast_mode=False，ensemble=False，pad=64 replicate
+PSNR vs expected = flow proxy（高=好）；symmetry = ||mid(A,B)-mid(B,A)||（低=一致）
+
+    model        interp ms   PSNR vs expected   symmetry   blocks   scale_list
+    4.15-lite    9.10        24.27 dB           0.03190    4        [8,4,2,1]
+    4.25-lite    11.58       21.80 dB           0.04411    5        [16,8,4,2,1]
+
+    → translation test：4.15 快（9.10 vs 11.58）、PSNR 高、symmetry 好
+    → 但 translation 係簡單 motion；4.25 嘅優勢係複雜/anime motion（呢個 test 捕捉唔到）
+    → 決定：用 4.25-lite（more capacity，複雜 motion 好啲）
+
+MIGraphX RIFE（sub_agent 研究）：
+    → 唔係 production-ready。GridSample 喺 MIGraphX 2.18/ROCm 10.1 係慢 decomposition
+      （JIT kernel 只喺 2.19/ROCm 10.2）；end-to-end broken（vs-mlrt #154 segfault）；
+      compile hangs（AMDMIGraphX #4029/#4164/#5234）。
+    → 結論：RIFE 留 torch fp16（proven path）。Re-evaluate 只喺 ROCm 10.2/MIGraphX 2.19+ 後。
+
+==================================================
+8. 2026-12-29 新 upscale model + 現時預設（v0.8.0 → commit dfa13e5）
+==================================================
+模型切換：AniScale2S → AnimeJaNai HD V3.1 Sharp1 Balanced (ONNX, fused NV12)
+- 品質 proxy（5 frames；720p GT→540p→720p bicubic 降級輸入→2×→area 回 720p→對 GT）：
+  Y-PSNR/SSIM/LPIPS：
+  AniScale2S AA off 34.53/0.9785/0.0566；AniScale2S AA 0.60 35.23/0.9829/0.0515
+  V3.1 Sharp1 Balanced 36.47/0.9867/0.0350；V3.1 Balanced 38.79/0.9907/0.0286
+  V3.1 Performance 39.59/0.9923/0.0264；ERANet N12 39.84/0.9930/0.0220
+  Cyte 37.73/0.9884/0.0364；Adore DML 32.31/0.9759/0.0555
+- Sharpness proxy (frame20 Y Laplacian)：baseline 3.72；V3.1 Balanced 3.12（偏柔）；
+  V3.1 Sharp1 Balanced 3.94（最接近 baseline）；ERANet 3.23；Adore DML 4.77。
+- 可選：V3.1 Sharp1 Performance 已加入 registry（official+fused ONNX 喺 RVE-engine）；
+  prof10 e2e 57.9fps（faster encoder）/ 73.1fps（Winograd+superfast）；社群：sharpness ★ vs Balanced ★★，
+  用戶決定暫時唔換 model；default 維持 Sharp1 Balanced。
+- 兼容性：Fallin Soft（官方 fp16/slim ONNX、TAS .pth）、Adore 標準 fp16 ONNX 喺 MIGX 2.18
+  GPU compile fail（CUGAN negative/crop Pad：pad kernel 4294967295 narrowing）；Adore DML 可 compile
+  但 14.73ms 慢過 baseline；Cyte 最快 microbench 但 quality risk 高。
+
+現時預設（RVE-Lite commit dfa13e5，2026-12-29 晚）：
+- Upscale：AnimeJaNai HD V3.1 Sharp1 Balanced (ONNX, fused NV12) + MIGX NV12-direct + Winograd on
+- RIFE 4.26-full + DRBA div4 + DRBA streaming-reuse CUDAGraph（RVELITE_DRBA_GRAPH=0 可關）
+- MIOpen find NORMAL（settings.py winograd_find=True；app 啟動 MIOPEN_FIND_MODE=NORMAL）
+- Encoder：libx265 superfast crf18 yuv420p10le 1440p48
+- dedup_mse=3、dedup_mode=只放大；edge_aa=0.0
+- 實測 prof10 10s（479 frames）：7.17–7.26s = 66.0–66.8fps；VRAM 724–803MB；
+  quicktest dedup on ~100fps（58% skipped），dedup off = 66.4fps（同 prof10 一致；100fps 係 dedup 特例）
+- x265 superfast vs faster（vs lossless ref）：Y-PSNR 46.98→45.96dB、SSIM 0.99287→0.99096
+  （−1.02dB/−0.0019）、檔 10.5→8.59MB、e2e +5.5fps（用戶決定預設 superfast）
+- Winograd V3.1 Sharp1 Balanced：raw fp16 max_abs 0.005–0.011、mean 0.0002、diff PSNR 68–69dB；
+  quality proxy Δ≈0（36.48/0.9867/0.0350 vs 0.0351）；microbench 5.98 vs 6.42ms
+- DRBA CUDAGraph：prof10 62.5→66.0fps；isolated graph vs eager max_abs 0.000488；VRAM +67MB
+- MIOpen find NORMAL：prof10 66.2–66.7fps（+0.2–0.7）；首次 warm tune ~3.8s
+- `_calc_drm` 死碼移除：0.387→0.275ms/call（~0.11ms/pair）
+- dedup_mse 5→3：1/4 luma RMSE threshold 2.236→1.732/255；prof10 0 skipped；quicktest exact-dup 仍 58%
+詳細：/tmp/rve_upscale_test/RESULTS.md

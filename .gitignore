@@ -1,0 +1,12 @@
+settings.json
+RVE-Lite.exe
+RVE-Lite.lnk
+run_rve_lite.bat
+quicktest_in.mkv
+rve_lite.log
+__pycache__/
+*.pyc
+.pytest_cache/
+build/
+dist/
+*.job

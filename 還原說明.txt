@@ -1,0 +1,214 @@
+================================================
+ RVE-Lite 還原說明（Checkpoint）—— 最新：MIGX v2 完成版
+================================================
+Checkpoint 日期 ：2026-12-29（第二個 checkpoint；舊嘅 pre-migx 喺下面附錄）
+Git 還原點 tag  ：ckpt-20261229-migx-v2
+Tarball 備份    ：$HOME/桌面/RVE-lite-checkpoint-2026-12-29-migx.tar.gz
+                 （整個資料夾快照，含 .git 歷史同所有 tag）
+查 tag 對應 commit：git rev-parse 'ckpt-20261229-migx-v2^{commit}'
+
+================================================
+ ⚠ 2026-12-29 晚最新狀態（未入上面 checkpoint tag/tarball）
+================================================
+最新 HEAD：dfa13e5（v0.8.0 新 model + Winograd/DRBA graph/MIOpen find/superfast/dedup_mse=3）
+舊 tag `ckpt-20261229-migx-v2`（239a326）同 tarball 只係歷史還原點，**唔包含**以下改動；
+要用最新版請直接用而家資料夾（git HEAD dfa13e5），唔好還原舊 tarball（除非你想返舊版）。
+
+現時預設（settings.json / settings.py）：
+ - upscale_model = "AnimeJaNai HD V3.1 Sharp1 Balanced (ONNX)"
+   （fused NV12 ONNX 放 RVE-engine/；MIGXNV12Onnx，NV12-direct ctypes，static map_input_dims，
+     唔再 quantize_fp16；舊 pth 路線保留；<720p/MIGX off fallback AniScale2S pth）
+ - migx_winograd = true（MIGRAPHX_ENABLE_WINOGRAD=1；預設開；可用 env=0 或 setting false 關）
+ - winograd_find = true（main._apply_env 設 MIOPEN_FIND_MODE=NORMAL；首次 tune 慢幾秒後 cache）
+ - encoder.speed = "superfast"（libx265 crf18 yuv420p10le；可 UI 改返 faster）
+ - rife_drba = true、rife_drba_div = 4；DRBA streaming-reuse CUDAGraph 預設開
+   （RVELITE_DRBA_GRAPH=0 可關；fresh pair/scene-cut eager fallback）
+ - dedup_mse = 3、dedup_mode = "只放大"；edge_aa = 0.0
+ - RIFE 4.26-full 不變
+
+實測（warm cache）：prof10 10s/479 frames = 7.17–7.26s / **66.0–66.8fps**（VRAM 724–803MB）；
+quicktest dedup on ~100fps（58% skipped 特例），dedup off = 66.4fps。
+可選 model：AnimeJaNai HD V3.1 Sharp1 Performance (ONNX) 已入 registry（default 仍 Balanced）。
+
+新 commit（舊 tag 之後）：108cc5f v0.7.5、5b802a7 v0.7.6、e2723b8 v0.7.7、ffe673a v0.7.8、
+05dffac v0.8.0、a2909f6 optional Sharp1 Performance、be1873a/2c58a91 Winograd default、
+6e2eb50 x265 superfast default、bda6e1b `_calc_drm` dead-code、807323d DRBA CUDAGraph+MIOpen find、
+4f0dd7f docs、dfa13e5 dedup_mse=3。
+最新詳細：更新日誌.md、/tmp/rve_upscale_test/RESULTS.md、RVE-engine 更新日誌.md/待辦事項.md/兩份 .txt。
+
+------------------------------------------------
+ 以下係舊 checkpoint（ckpt-20261229-migx-v2，2026-12-29 較早）歷史說明
+------------------------------------------------
+呢個 checkpoint 凍結咗以下已驗證狀態：
+ 1. 預設配置 = MIGX NV12 ＋ RIFE 4.26-full ＋ DRBA div4
+    （use_migraphx=true、rife_drba=true、rife_drba_div=4、
+      interpolate_model="RIFE 4.26-full (Custom, Portable)"）
+ 2. MIGXNV12：NV12 一體化 graph ＋ ctypes GIL-free ＋ fp16 輸入 graph（-NV12h.mxr）
+    ＋ 直接 D2H staging ＋ destroy 背景釋放；RGB fallback 保留
+ 3. engine.py：NV12-direct path（_put_nv12_host 直填 pinned slot）
+ 4. RIFE Frame10 HIP graph capture（plain pair；失敗自動 fallback eager）
+ 5. 舊 checkpoint（pre-migx）全部內容照舊（DRBA div2 整合、engine race 修復等）
+
+實測數字（prof10 10 秒片：720p 240 幀 → 479 幀 1440p48 HEVC 10bit x265 faster crf18）：
+ - 預設（MIGX + 4.26-full + DRBA div4）：46.0 fps
+ - MIGX + 4.26-full（DRBA 關）：50.2 fps
+ - 純 torch（use_migraphx=false）：36.9 fps
+ - 今次 session 最初（純 torch，無 graph）：31.8 fps（現預設比佢快 +45%）
+ - quicktest（dedup 58%）：71.0 fps
+ - VRAM 650–676 MB
+ - 畫質：舊/新輸出 encoded PSNR 99.0（一樣）；MIGX NV12 對 torch fp16
+   97% bytes 一樣、3% 差 1–3 LSB；fp16-in graph 對 fp32-in graph 0 byte 差異
+ - Phase C（worker lookahead pipeline）試過 → 否決：MIGX ctypes 同 torch
+   真 GPU 並行會 hipErrorLaunchFailure/hang（已 revert，冇留喺 code）
+ - profiling 報告：$HOME/.opencode/plan/prof10_report_and_plan.md
+
+pre-migx checkpoint 之後新增嘅 commit：
+ 8a574c6 MIGXNV12 runner（NV12 一體化 + ctypes GIL-free）
+ 86e1997 engine NV12-direct path
+ 289deaf docs v0.7.0/v0.7.1
+ 9c6d1d8 RIFE Frame10 HIP graph capture（Phase A）
+ 1bdf72f destroy 背景釋放（Phase B）
+ d7c86ce / 353256d docs v0.7.2（profiling + Phase C 否決記錄）
+ 768e18d 預設配置：MIGX + 4.26-full + DRBA div4
+ e5c0bca upscale fp16 輸入 graph + 直接 D2H staging
+ 8682c72 docs v0.7.4
+（再加本檔更新 commit）
+
+------------------------------------------------
+ 一、三級還原方法
+------------------------------------------------
+
+【A】成個資料夾還原（最徹底，連 git 歷史一齊返）
+    rm -rf "$HOME/桌面/RVE lite"
+    tar -xzf "$HOME/桌面/RVE-lite-checkpoint-2026-12-29-migx.tar.gz" -C "$HOME/桌面"
+
+【B】Git 層面還原（次新改動想保留就先 stash）
+    cd "$HOME/桌面/RVE lite"
+    git stash
+    git reset --hard ckpt-20261229-migx-v2
+
+【C】單一檔案還原（例：rve_lite/engine.py）
+    git checkout ckpt-20261229-migx-v2 -- rve_lite/engine.py
+
+------------------------------------------------
+ 二、注意事項
+------------------------------------------------
+ 1. 還原後 settings.json 會返 checkpoint 值：
+    use_migraphx=true、rife_drba=true、rife_drba_div=4、
+    interpolate_model="RIFE 4.26-full (Custom, Portable)"。
+ 2. 4.26-full 權重路徑：$HOME/桌面/RVE-engine/drba_compare/flownet_v4.26.pkl
+    （models_registry.py 已加 RIFE 4.26-full 條目；舊 checkpoint 冇呢個條目）
+ 3. MIGX cache 喺 ~/.cache/rve-lite/migraphx/：-NV12h.mxr（fp16 輸入，現用）；
+    舊 -NV12.mxr 唔再用但無害，刪咗會自動重 compile（約 5 秒）。
+ 4. 想最快（50.2fps）：Advanced 閂 DRBA（或 rife_drba=false）；
+    想 DRBA 畫質穩啲：div 改 2（約 41–43fps）。
+ 5. 想返去 MIGX 接入前（2026-12-29 今日最早狀態）：
+    tag ckpt-20261229-pre-migx + 下面附錄嘅舊還原說明。
+
+================================================
+ 舊 checkpoint 文件（pre-migx，2026-12-29）—— 原樣保留如下
+================================================
+
+================================================
+ RVE-Lite 還原說明（Checkpoint）
+================================================
+Checkpoint 日期 ：2026-12-29
+Git 還原點 tag  ：ckpt-20261229-pre-migx
+Tarball 備份    ：$HOME/桌面/RVE-lite-checkpoint-2026-12-29.tar.gz
+                 （整個資料夾快照，含 .git 歷史同 tag）
+查 tag 對應 commit hash：git rev-parse ckpt-20261229-pre-migx
+
+呢個 checkpoint 凍結咗以下已驗證狀態：
+ 1. DRBA div2 插幀整合完成（rife_drba 預設關、rife_drba_div 預設 2）
+ 2. engine.py 兩個 race/bug 修復（NV12 slot refcount + gpu.record_stream）
+ 3. 之前幾個 session 未 commit 嘅 MIGX / RIFE 檔案全部入庫
+ 4. MIGX 新路線（ctypes + NV12 一體化）研究結論已驗證但【未接入】
+
+------------------------------------------------
+ 一、三級還原方法
+------------------------------------------------
+
+【A】成個資料夾還原（最徹底，連 git 歷史一齊返）
+    1. 刪走舊資料夾：
+       rm -rf "$HOME/桌面/RVE lite"
+    2. 解壓返：
+       tar -xzf "$HOME/桌面/RVE-lite-checkpoint-2026-12-29.tar.gz" -C "$HOME/桌面"
+
+【B】Git 層面還原（推薦；次新改動想保留就先 stash）
+    cd "$HOME/桌面/RVE lite"
+    git stash                      # 如有 checkpoint 之後嘅新改動想留住
+    git reset --hard ckpt-20261229-pre-migx
+
+【C】單一檔案還原（例如只返 engine.py）
+    cd "$HOME/桌面/RVE lite"
+    git checkout ckpt-20261229-pre-migx -- rve_lite/engine.py
+
+------------------------------------------------
+ 二、呢個 checkpoint 包住嘅改動
+------------------------------------------------
+
+◆ 今次 AI session 做（DRBA 整合）：
+  - rve_lite/drba.py        （新檔）DRBA streaming 實作：dense softsplat、
+                            低解像 DRM、streaming reuse、DrbaFrame stateful wrapper
+  - rve_lite/engine.py      render() 加 rife_drba / rife_drba_div 參數；
+                            scene-cut 偵測（MAD>30 或 MAD>15 且 corr<0.55）；
+                            cut / dedup skip / GPU fault 自動 reset + plain fallback；
+                            ＋ NV12 slot refcount & record_stream race 修復
+  - rve_lite/pipeline.py    傳兩個 DRBA flag 落 engine
+  - rve_lite/settings.py    新 default：rife_drba=False、rife_drba_div=2
+  - rve_lite/ui_main.py     Advanced tab：DRBA checkbox＋解像度下拉（關時反灰）
+  - 還原說明.txt             本檔案
+
+◆ 之前 session 留低、今次一併入庫：
+  - rve_lite/migx_upscaler.py（新檔）MIGX fp16 upscaler（pybind 路徑）
+  - rve_lite/rife_model.py / models_registry.py / ffmpeg_utils.py
+  - tests/test_queue_confirm.py / tests/test_stage_flags.py
+  - RVELite.spec / run_rve_lite.bat / e2e_native.log / quicktest 相關
+  - settings.json（當時值：dedup_mse=5、dedup_mode=只放大、
+                  use_migraphx=false、edge_aa=0、rife_drba 未有 key=用 default）
+  - 你嘅 bench 工具：bench_batching.py、bench_speed_detail.py、bench_stages.py、
+                    correctness_check.py、profile_wall.py、trial_migx.py、trial_torch.py
+  - 你嘅文檔：更新日誌.md、待辦事項.md、對比測試記錄.txt、已知問題與失敗實驗.txt
+
+◆ 刻意冇擺入 git（但喺 tarball 有）：
+  - _backup_torch_121s/                     （你自己嘅舊版備份 dir，40KB）
+  - quicktest_in_rveLite_1440p48fps.mkv     （測試產物，133MB）
+  - __pycache__                            （已由 git 除名，.gitignore 本來就有）
+
+------------------------------------------------
+ 三、呢個狀態嘅實測數字（還原返嚟＝呢啲數）
+------------------------------------------------
+
+DRBA div2（flag 開）：
+  - 單 pair 720p：div1 26.8ms / div2 15.7ms / div4 13.4ms
+  - engine（motion91）：plain 31.0fps → DRBA div2 26.5fps（含一次性 warmup，
+    steady ~29fps）
+  - 長片 34 秒（816 幀）：plain 36.4fps / 9.99Mbps → DRBA div2 33.3fps /
+    9.82Mbps；VRAM 650MB
+  - quicktest（243 幀，含 freeze / cadence / 3 個硬切）：hold 段同 plain 完全
+    一致（99dB）；cut 位正確 reset；連續段 vs plain 平均 44.6dB（正常差異）
+  - hold（重複幀）誤差：平均 0.0115/255，max 1.59/255
+
+flag 全關回歸：
+  - 輸出同修復前 pixel-identical（PSNR 99.0dB），bitrate 3202.73 kb/s 一致
+
+MIGX 研究結論（研究完、未接入）：
+  - pybind prog.run / run_async 期間完全唔放 GIL → 先至係 engine 慢 10% 嘅真兇
+  - pinned memory 餵 MIGX 會毒化 HIP context（"already mapped" 連環爆）→ 永遠唔好
+  - ctypes 直接 call libmigraphx_c.so.3 嘅 migraphx_program_run：
+    輸出 maxdiff 0.0000000、GIL 全放 → 已驗證可行
+  - NV12 一體化 .mxr（upscale+BT.709+uint8 一個 graph，7.2s compile）：
+    engine 模擬實測 50.7–51.8 out-fps vs torch 32.9–36.8（快約 40%）；
+    bitrate 2892 vs 2887 kb/s（一樣）；逐 byte 比對 97% 相同、3% 差 1–3 LSB
+  - 相關檔案：~/.cache/rve-lite/migraphx/…-NV12.mxr（ctypes 用呢個）
+  - 結論：接入前保持 use_migraphx=false
+
+------------------------------------------------
+ 四、注意事項
+------------------------------------------------
+ 1. 還原後 settings.json 會返到 checkpoint 嗰刻嘅值。
+ 2. MIGX 嘅 .mxr cache 喺 ~/.cache/rve-lite/，還原唔會影響佢。
+ 3. __pycache__ / .pyc 係 runtime 垃圾，還原後 Python 會自動重生，唔使理。
+ 4. （歷史）舊 checkpoint 時用 MIGX 要 use_migraphx=false（pybind GIL 未修）；現時 HEAD 已用 ctypes
+    NV12-direct 並預設 use_migraphx=true，見頂部最新狀態。
+ 5. 還原方法 A（tarball）同 B（git）效果一樣；C 最細範圍。

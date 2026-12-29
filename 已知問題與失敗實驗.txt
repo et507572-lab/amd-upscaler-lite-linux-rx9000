@@ -1,0 +1,410 @@
+========================================
+RVE-Lite 已知問題 & 失敗實驗記錄
+最後更新：2026-12-11（v0.5.3）
+App：%USERPROFILE%\Desktop\RVE lite
+
+章節索引
+  【A】 已知問題（未解決 / 已緩解）
+  【FIX】 修正紀錄（已修好嘅 bug）
+  【B】 試過但失敗 / 無效嘅方案（附實測數字，唔好再試）
+  【C】 效能現況
+  【D】 引擎 A/B（native vs RVE backend）
+  【E】 量測工具陷阱（做實驗前必讀）
+
+各版本改動      → 見同一資料夾「更新日誌.md」
+所有 A/B 數字   → 見同一資料夾「對比測試記錄.txt」
+========================================
+
+
+========================================
+【A. 已知問題（未解決 / 已緩解）】
+========================================
+
+A1. 顏色・調色偏移　【已量化，待修】
+    - 已用數字量化（p10 段、t=2s、引擎輸出 vs 原片上採樣參考）：
+        平均每通道差：R +0.36　G −6.26　B −6.30（mean abs 9.64）
+      → 紅幾乎冇變、綠藍一律低 ~6/255（≈2.4%）＝典型 matrix/range 唔匹配
+    - 懷疑成因：engine 用 RGB24 pipe 餵 ffmpeg，由 swscale 自動揀 matrix / range；
+      源片係 bt709 limited。兩邊轉換用咗唔同 matrix 或 full/limited 唔一致
+    - 修法：probe 讀走源片 color_space / color_range / color_primaries / color_transfer，
+      讀取同編碼兩邊都明確帶 bt709 + tv range
+    - 注意：唔關 AMF 事（測試片係 x265 出、Main 10、標籤正常）
+    - 補充（2026-12-11）：**B2 路線（無修復 model）冇呢個偏移**，只有 A 路線有
+      → A 路線偏色元兇係 SPANGELION（G −4.7 / B −5.4）
+
+A0. 編碼器定案（2026-12-12）　【已定】
+    libx265 + CRF 18 + preset faster（檔案最細 5.66 MB、VMAF 96.4、標籤正確）
+    av1_amf / hevc_amf 保留作實驗，但預設唔用（色彩標籤 smpte2084 問題）
+
+A2. AMF 硬件編碼（hevc_amf）問題　【已封鎖，預設關】
+    - (a) AMF（VCN）同 ROCm HIP 運算同時跑 → GPU hang（hipErrorLaunchFailure）
+          → 驅動 TDR 閃退；10 秒片可以過，長時間必爆
+    - (b) 輸出 profile 報 hevc (Main) 但 pix_fmt 報 yuv420p10le（唔一致）
+    - (c) **色彩標籤錯誤**：塞 `unknown/bt2020/smpte2084`（HDR10 PQ + BT.2020）落 SDR 片
+          → 播放器當 HDR 做 tone mapping → 顏色必錯
+    - (d) 速度：AMF 17.2–17.8s vs x265 17.6s → 冇優勢（編碼本來已同計算重疊）
+    - (e) 【av1_amf，2026-12-12 實測】同樣有色彩標籤問題：輸出標成
+          `unknown/unknown/smpte2084`（HDR PQ）→ 播放器可能當 HDR 處理；
+          加 `-colorspace bt709` 只改到 colorspace，trc 仍係 smpte2084（encoder 覆寫）
+          · 好處：純編碼 419 fps（5.7× libx265）；引擎端到端 110.8s vs libx265 115.1s
+            （差 3.7%，跑與跑波動 ±10% → 對總時間冇實質影響）
+          · 缺點：同 qp 之下檔案大 75%（要 qp≈34 才追到 x265 crf18 大小）
+          · 穩定：兩次引擎跑冇 GPU fault（hevc_amf 之前會 TDR）
+          · 速度級別實測：`-quality` speed 432 / balanced 425 / auto 420 / quality 173 /
+            high_quality 57 fps → 速度差 7.6×，但檔案只差 3%；`-usage ultralowlatency`
+            又快又細（431 fps / 9.60 MB），已設為 App 預設；`-usage high_quality(4)` 直接失敗
+          · 要同 x265 crf18 相若大小要降到 QP≈34（App quality 範圍已擴到 40）
+          · 畫質（SSIM/PSNR vs master）：-quality 級別對畫質零影響；同一大小下
+            x265 高 ~5 dB（x265 crf10 63.5 dB vs av1_amf qp14 58.2 dB）
+            → 唔理大小就用 libx265 CRF 10–12，唔好用 av1_amf 追畫質
+          · x265 CRF12 三個 preset：faster 62.21 / medium 62.92 / slow **64.15** dB
+            → crf12+slow 已勝 crf10+faster（10.43 MB vs 11.39 MB）；preset 比降 CRF 有效
+          · 流水線兼容性實測（30 秒片）：crf12 slow = 107.7s，同 crf18 faster 基準 114.3s 一樣
+            → 編碼慢完全唔影響總時間（GPU 計算端冇被搶）；只有 CPU 佔用上升
+            → 臨界點：流水線產出 >23 fps 時才變瓶頸（現時 14.3 fps）
+    - 結論：UI 保留 libx265 / av1_amf / hevc_amf 三個選項，**預設仍然 libx265**
+
+A3. 偶發 hipErrorLaunchFailure（GPU 層 fault）　【已緩解】
+    - 2026-12-11 一日內出現 4 次（AMF 1 次、native 3 次；大部分重跑即過）
+    - 確定同 GPU 微調（−45mV undervolt / 自訂 clock、power limit）有關
+    - 緩解（v0.5.3）：**整個逐幀單元**（edge-AA + upscale + to_rgb 傳輸）都包 retry，
+      RIFE 呼叫同樣 retry，各 3 次 + empty_cache；仍失敗先 raise（詳見 FIX-2）
+    - 建議：還原 GPU 出廠設定跑一晚驗證
+
+A3b. 【已解】「11ms vs 57ms 差 5 倍」＝量度工具假象，唔係真問題
+    - 真相：**CUDA events 喺呢個 ROCm stack 上捉唔到 MIOpen 嘅工作**（跑喺另一條 stream）
+      → event-based 計時一律低估約 5 倍
+    - 實測對照（同一支 APISR、同一份 code）：
+        event-based        10.81 ms/幀 → 等效 243 TFLOPS（物理不可能，峰值 97）
+        wall-clock + sync  61.02 ms/幀 → 等效  43 TFLOPS ✅ 合理
+    - 因此：APISR 真實 ~60 ms/幀（唔係 11/21ms）；所謂「每幀 44ms pipeline 開銷」唔存在
+    - 連帶更正：之前報「conv 130 TFLOPS / 峰值 156」「APISR 等效 124 TFLOPS」全部係
+      event-based → 不可信；真實 conv 效率約 58.8 TFLOPS（GEMM 天花板 124.4）
+    - 未解釋：點解只到 ~47%（kernel 選擇？細通道 conv？）→ 只能等 AMD 改善 MIOpen
+
+A4. GPU 時間片爭奪 → 桌面（Mon）掉幀　【部分緩解】
+    - 現象一：GPU 專用記憶體曾衝到 15.5/16.0 GB → 桌面合成器無 VRAM → 掉幀
+      緩解：VRAM 上限 80%（~12.7GB）、進程 Below Normal 優先級、讓路 sleep
+    - 現象二（用戶觀察，Task Manager）：Compute 1（HIP 計算 queue）有 spike、
+      3D（桌面）長期 0–3% → 計算 queue 霸住時間片，桌面合成器搶唔到
+      判斷：AMD Windows 驅動 queue 時間分配問題，非硬件故障
+    - 可用工具：讓路 sleep（0/1/2/4/8 ms，預設 0 = 最快；8ms 約慢 12% 但桌面最順）
+    - 用戶想法「改成 APISR + RIFE 一次過」→ **現行 native engine 已經係一次過**
+      （同一 loop：修復 → RIFE → 放大 → 寫檔，無中間檔）
+    - 【已解】「每幀 44ms 去邊」→ 係量度假象（CUDA events 捉唔到 MIOpen 工作），
+      APISR 真身就係 ~59 ms/幀（見 A3b 同【C】）
+
+A5. 首次執行需要 MIOpen 調優　【已有工具】
+    - 新的 conv shape / 新 batch size 都要重新 kernel 搜尋（數十秒至數分鐘）
+    - 工具：Advanced tab「清除 MIOpen 快取」、「安全調優模式（唔讀寫快取）」、「10 秒試跑」
+
+A6. 超頻風險　【用戶自行管理】
+    - 極限超頻唔穩 → 可能污染 MIOpen 快取（記錄咗差嘅 kernel 選擇）
+    - 建議流程：改超頻設定後 → 先「清除 MIOpen 快取」→ 開「安全調優模式」→ 10 秒試跑
+
+A7. RIFE 4.15-lite 佔比　【非問題，供參考】
+    - 重測（2026-12-11，wall-clock + sync）：
+        720p = 8.12 ms/對（= 4.06 ms/輸出幀）、1080p = 17.97 ms/對
+        batch 2/4 無益處（8.27 / 9.05 ms/對）
+    - B2 全鏈（RIFE + APISR、720p→1440p）約 70 ms/幀 → RIFE 只佔 ~6%，已到頂
+    - 註：單位係「一對」（2 幀輸入 → 1 中間幀）
+    - 量測陷阱已擴充成獨立章節【E】（見文件末尾）
+
+A8. Linux 原生移植（2026-12-18）　【已就緒，有備註】
+    - ROCm 10.1 定案（.venv101：torch 2.16.0+rocm10.1、MIGraphX 2.18.0）。10.2 wheel 係 gfx1201 bug 版本（hipErrorInvalidKernelFile），10.0/10.1 全 OK。
+    - MIGraphX fp16 upscale 係可選（render(use_migraphx=False) 預設）。720p 快 0.73x，256 慢 1.2–1.4x → video resolution 專用。
+    - RIFE 留 torch fp16（MIGraphX RIFE 唔 production-ready，見 B15）。
+    - models_registry Linux-native（Windows src.ModelHandler dependency 移除，直接用 RVE-engine 模型檔）。
+    - Restorations 刪除（engine.py restorations stage 移除；B2 路線 RIFE + upscale 定案）。
+    - 備註：full engine（spandrel backend）喺 Linux 未完整測試；B2 路線行 native engine。
+    - GUI：PySide6 Linux 行得（selftest "ui ok"）；desktop launcher ~/桌面/RVE-Lite.desktop。
+
+
+========================================
+【FIX. 修正紀錄（已修好嘅 bug）】
+========================================
+
+FIX-1（v0.5.2）Stage 開／關無法保存　【嚴重】
+    症狀：設定「唔用修復」（denoise/decompress 關掉）之後，下次開 app 自動變返
+          DRUNET(Slow) + DeH264 SuperUltraCompact，而且 checkbox 自動打勾
+          → 即係 B2 路線根本無法保存
+    根因：UI 只把「model 名」寫入 settings，從來冇寫「開／關」狀態；
+          model 名由 combo 現時項寫入 → 未打勾嘅 stage 仍會寫入第一項名
+    修正：新增 use_interpolate / use_denoise / use_decompress / use_upscale 旗標（權威）；
+          model 名照樣保留（重新打勾即回復原選擇）；舊 settings（無旗標）回退「有名 = 開」
+    驗證：load → save 循環後 B2 設定保持不變；新增 5 個單元測試
+
+FIX-2（v0.5.3）GPU fault retry 範圍過窄 ＋ debug 計時互相偷時間
+    症狀一：to_rgb（.cpu() 傳輸）爆 hipErrorLaunchFailure 就整個 render 中斷
+            （10 秒試跑只寫到 544 幀）
+    修正一：retry 由「只包 upscale forward」擴大到整個逐幀單元
+            （edge-AA + upscale + to_rgb），RIFE 呼叫亦加同樣 retry（各 3 次）
+    症狀二：debug 報 rife 7.2s / up 190.4s，實際應為 rife ~12s / up ~185s
+            → GPU 非同步工作被算落「後面」嘅 stage
+    修正二：debug 模式下每個 stage 前後加 torch.cuda.synchronize()（_syncd）；
+            正常跑（非 debug）唔受影響
+    驗證：重跑 10 秒片正常（571 幀 / 47.7s / 12.0 fps）
+
+FIX-7（v0.5.13）按 Start 爆 `Prepare failed: argument of type 'Settings' is not a container or iterable`
+    症狀：UI 按 Start 就彈錯誤，完全無法開始 render
+    根因：`stage_model()` 用 `"use_x" in settings` 做成員測試，但 UI 係直接傳 `Settings` 物件
+          （唔支援 `in`）→ TypeError。單元測試全部用 dict，所以測試冇捉到。
+    修正：新增 `pipeline._has(s, key)`（先取 `s.data` 再做 `in`，任何類型失敗都回 False）
+    教訓：函式要同時接受 dict 同 Settings 物件；測試要用真實呼叫路徑（Settings 物件）
+    驗證：新增 tests/test_prepare_settings_obj.py（3 個測試）；用用戶真實片段跑 prepare+run 成功
+
+FIX-6（v0.5.5）「upscale 未打勾但仍然放大」＝顯示／命名錯誤，實際冇放大
+    症狀：取消 Upscale 後，Media info 仍顯示 1920x1080 -> 3840x2160，輸出檔名亦寫 2160p
+          → 用戶以為程式無視設定照樣放大
+    實情：engine 喺 upscale 未開時係**直接 pass-through**（無 model、無 resize，輸出 = 來源）
+          ，真正出錯嘅只係兩處由 `resolution_multiplier` 直接推導嘅顯示：
+          (a) Media info 嘅 Resolution 行 (b) 輸出檔名 `_2160p60fps`
+    修正：新增 `pipeline.effective_scale()`（**以 upscale toggle 為準**），
+          顯示、檔名、倍數輸入框全部跟佢；倍數框在 upscale 關閉時反灰
+    驗證：upscale 關 → 檔名 `p10_rveLite_720p48fps.mkv`；開 → `..._1440p48fps.mkv`
+
+FIX-5（v0.5.4）單段模式簡化介面（只留 B1/B2 路線）
+    - 開單段模式 → 隱藏 Decompress / Denoise 兩行（介面只剩 Interpolate + Upscale）
+    - 同時自動 `use_denoise = use_decompress = False`；關閉後兩行回復（model 名保留）
+
+FIX-3（v0.5.1）中途停機偵測唔到 → 手動續跑 ＋ 段長「0 = 不分段」
+    - Advanced tab 新增「手動續跑（揀 job 資料夾）」：讀 job.json → 排入隊列 → 顯示已完成段數
+    - 段長新增「0（不分段）」：整條片當一段、唔切片、直接讀原檔（零額外磁碟）
+
+FIX-4（v0.5.0）資料夾模式（24 集自動排隊）
+    - 自然排序（第1話→第2話→第10話）、跳過已有輸出、延遲 prepare（唔會一次過切片）
+
+FIX-5（v0.4.2 / v0.4.3）讓路 sleep UI 可調；B2 路線設為預設
+    - 讓路 sleep：0（預設，最快）/ 1 / 2 / 4 / 8 ms
+    - 預設組合：RIFE 4.15-lite + APISR RRDB、edge_aa 0.60、段長 10 分鐘
+
+FIX-8（v0.5.18）不分段模式 progress bar 計錯
+    症狀：段長揀「0（不分段）」時，舊代碼 fallback 去 600 秒估算（28800 幀），
+          進度條龜速或提早卡 100%
+    修正：`_seg_plan()` 喺 segment_seconds=0 時改用源片 duration 計幀數；
+          Interpolate 關時以 factor 1 計（同實際輸出一致）
+
+FIX-9（v0.5.18）factor 無聲變成整數（UI 0.1 步進誤導）
+    症狀：RIFE 只支援整數倍數；native engine 用 round、pipeline 用 ceil、backend 用截斷，
+          legacy 1.5 會令幀數同輸出 fps 唔一致
+    修正：`pipeline.norm_factor()` 統一正規化（1.5→2）；UI spin 改整數步進（1–4）；
+          遇到小數設定 log 警告；檔名／Media info／engine 全部一致
+
+FIX-10（v0.5.18）writer thread 沒有 exception handling
+    症狀：x265（writer）中途死掉 → q_out 塞滿 → 主 loop 卡死喺 put，Stop 都救不到
+    修正：reader／writer 包 try/except；writer 死掉後 drain queue 令 producer 唔 block；
+          主 loop 偵測到 pipe 死就早停餵幀；render 結束 raise 明確 RuntimeError
+          （pipeline 接住 → retry 一次 → 標 segment failed）
+
+FIX-11（v0.5.18）native engine 硬編碼 2x 輸出
+    症狀：registry 有 4x model（Nomos8k 等）；選咗佢時 model 出 4x 幀，
+          engine 卻用 2x 尺寸編碼 → frame size 唔符
+    修正：由 registry 讀 model 原生 scale（`out_scale`）；同用戶 resolution_multiplier
+          唔符時喺 remux 階段用 lanczos 縮細；2x model 行為同以前完全一樣
+
+FIX-12（v0.5.18）ETA 欄顯示已用時間
+    修正：native engine 改報真 ETA（已用時間 × 剩余幀／已完成幀）；
+          RVE backend 原有 ETA 字串直通顯示
+
+另（v0.5.18 調查結論，非 bug）：
+- `-map 1:a?` 經 ffmpeg 實測會 copy 所有音軌（審查關注唔成立）
+- gfx12 Winograd kernel：rocm-libraries#3000 已 merge 入 develop；本機 MIOpen 3.6.1
+  DLL 包含 12 個 gfx12 Winograd kernel，tuning cache 有用過佢嘅記錄；預設
+  DYNAMIC_HYBRID 跳過靜態 kernel → app 加開關 `winograd_find`
+  （MIOPEN_FIND_MODE=NORMAL，預設關），待 Strata 停咗實測
+
+
+========================================
+【B. 試過但失敗 / 無效嘅方案（附實測數字，唔好再試）】
+========================================
+
+B1. stage batching（一次過 8 幀：修復→RIFE→放大）
+    - 結果：改 batch size = 所有 conv shape 改變 → MIOpen 快取全部失效
+      → 重新搜尋 / 編譯 → 實測 30 分鐘零進展、GPU 只有 11%
+    - 另外發現 carry-index bug（prev 攞錯 chunk 最後一幀）→ 跳幀／重複插幀
+    - 結論：放棄（已 revert，程式碼保留喺 git commit 5a30ecd）
+
+B2. RIFE-only batching（只 batch 插幀，放大照舊逐幀）
+    - 720p 全鏈：batch=1 73.9ms vs batch=4 74.4ms（噪音內，無增益）
+    - 隔離重測（2026-12-11，ms/對）：720p 8.12 / 8.27 / 9.05；1080p 17.97 / 19.36 / 21.06
+    - 結論：batch=1 已飽和 GPU；參數 rife_batch_pairs 保留（預設 1）
+
+B3. 放大 batch（AniScale2S / APISR batch 2/4/6/10）
+    - AniScale2S：28.3 → 61.1 ms@4K 越批越慢；APISR batch 2 = 15.43 vs batch 1 = 16.45 fps
+    - 4K batch 4 直接 OOM
+    - 結論：小 model 逐幀最快
+
+B4. bf16（全模型轉 bfloat16）
+    - APISR：7.26 fps vs fp16 16.45 fps（慢 2.26×），VRAM 更回到 fp32 級（4955MB）
+    - RIFE：35.2 vs 50.4 mids/s
+    - 原因：MIOpen 喺 gfx1201 冇原生 bf16 conv kernel → fallback fp32
+    - 結論：只用 fp16
+
+B5. fp8 conv（389 TFLOPS 理論值）
+    - PyTorch：slow_conv2d_cuda / im2col_out_cuda 都 not implemented for Float8_e4m3fn
+    - 用 im2col + torch._scaled_mm 模擬：RRDB shape 只得 55.9 TFLOPS
+    - 結論：硬件有，軟件（PyTorch/MIOpen conv）未接線，做唔到
+
+B6. SWMMAC 稀疏加速（RDNA4 有 2:4 sparse 指令，理論 2×）
+    - MIOpen.dll 內 "swmmac" 出現次數 = 0 → 冇任何 sparse kernel
+    - 要用就要自寫 HIP kernel + 模型剪枝重訓
+    - 結論：不可行
+
+B7. fast_mode（RIFE）
+    - 720p、fp16、batch 4：ensemble on 59.2 → 40.7 fps（慢 31%）
+    - 原因：scale list [4,2,1,1] 令最後兩級都喺 1× 解像度做，總像素更多
+    - 結論：負優化，永遠關
+
+B8. channels_last / HIP graph capture / MIOpen benchmark
+    - channels_last：±0；graph capture：+1%（launch 開銷唔係樽頸）
+    - MIOPEN_FIND_MODE=FAST：crash（invalid device function）
+    - MIOPEN_FIND_MODE=NORMAL：+1.6%（噪音內）
+    - cudnn.benchmark=True / MIOpen 全搜：hang 幾分鐘
+    - TunableOp：只管 GEMM，且 gfx1201 上會觸發 GPU MODE1 reset
+    - torch.compile：Windows 冇 Triton
+
+B9. ONNX Runtime + MIGraphX（另一 AI 建議，聲稱快 20–50%）
+    - ORT + MIGraphX EP fp16（APISR 720p→1440p）：15.31 fps vs PyTorch 16.45 fps（慢 7%）
+    - 加 MIGRAPHX_ENABLE_NHWC=1：15.48 fps（+1%）；fp32：4.62 fps
+    - 陷阱：provider option 只認 migraphx_exhaustive_tune；migraphx_fp16/int8 會靜靜雞 fallback CPU
+    - 首次 compile 要 151 秒
+    - vs-mlrt 雙重死路：捆綁 MIGraphX 2.12 喺 gfx1201 一讀 ONNX 就崩（0xC0000409）；
+      vsmigx.dll 係 VapourSynth API 3，同 R82（API 4）唔兼容
+    - 結論：唔值得（「快 2–3×」嘅來源係 ResNet-50 batch1 派發型 benchmark，唔適用）
+
+B10. WSL2 + ROCm 10.x（gfx1201）
+    - 環境成功（Ubuntu 24.04、/dev/dxg 通、torch.cuda.is_available() = True、認到 RX 9070 XT）
+    - 但任何 kernel launch 都 fail：hipErrorInvalidKernelFile（連純 4096³ GEMM 都唔得）
+    - gfx1201 code object 其實有（libgfx1201.kpack、rocprofiler/gfx1201/*.hsaco）
+      → 係 native-KFD 格式，DXCore 路徑拒收
+    - 上游：ROCm 10.1 首個 kernel 卡死（#13291）、10.1/10.2 host-visible 配置令吞吐跌 31–45%（#13006）
+    - 社群實測可行嘅係 ROCm 7.2.x，但 ORT 1.29 / MIGraphX 2.19 只出 +rocm10.2 建置
+    - 結論：死路，已 unregister Ubuntu 發行版復原
+
+B11. 段長（segment length）作為效能槓桿
+    - 舊 RVE backend 每段重載模型 → 每段 20–40 秒開銷（所以以前建議 20–30 分鐘段）
+    - 現行 native engine 改為每 job 只載一次模型 → 實測每段固定開銷 0.28 秒
+    - 結論：段長對速度已無影響，只用嚟控制斷點粒度
+      （建議 10 分鐘；每集約 20 分鐘可選 0 = 不分段）
+
+B12. x265 preset 影響
+    - faster 73.5 ms/幀 vs ultrafast 73.0 ms/幀 → 無分別
+    - 原因：encoder 係獨立進程同 GPU 計算重疊，永遠追得上
+    - 結論：唔值得為編碼做優化
+
+B13. tilesize（RVE backend）
+    - tilesize 512：RVE pass B 由 40s 變 64s（更慢）
+
+B14. 4-model 疊入同一 backend process
+    - 結果：segfault（c10_hip.dll exit 139）
+    - 現狀：native engine 逐個 stage 順序跑，冇問題
+
+B15. MIGraphX RIFE（frame interpolation）
+    - 研究（sub_agent，2026-12-18）：唔係 production-ready。
+    - GridSample 喺 MIGraphX 2.18/ROCm 10.1 係慢 decomposition（concat+gathernd，78ms bottleneck，issue #5140）；optimized JIT kernel（PR #5139）只喺 MIGraphX 2.19/ROCm 10.2。
+    - end-to-end broken：vs-mlrt #154（RIFE 4.6 fp16 segfault on RX 7700 XT），maintainer「never been able to run rife on it」。
+    - compile hangs：AMDMIGraphX #4029（hang）、#4164（RIFE v4.25 heavy >7h on 2.12，gfx1201）、#5234（4-11x compile regression gfx1201 in 2.17）。
+    - 無 benchmark 證明 MIGraphX 贏 torch fp16；vs-mlrt #136「MIGX usually worse than NCNN for RIFE」。
+    - 結論：RIFE 留 torch fp16（proven path，11.58ms @720p）。Re-evaluate 只喺 ROCm 10.2/MIGraphX 2.19+（GridSample JIT）＋ gfx1201 clean test 後。
+
+
+========================================
+【C. 效能現況（2026-12-11，全部 wall-clock + synchronize 量度）】
+========================================
+可信效率表（event-based 數字一律唔可信，見【E】）：
+    大型 GEMM 4096³（hipBLAS）       1.10 ms  → 124.4 TFLOPS  ← 實際天花板
+    單 conv 64ch 3×3 @720p（MIOpen） 1.16 ms  →  58.8 TFLOPS
+    APISR 2x RRDB（2.63 TFLOP/幀）  59.2 ms  →  44.5 TFLOPS
+    B1 SPANPlus（實跑）              ~54 ms/幀
+    RIFE 4.15-lite（720p）           8.12 ms/對 = 4.06 ms/輸出幀
+
+結論：
+    1. 唔係時脈問題——GEMM 跑到 124 TFLOPS，證明硬件同驅動正常（用戶判斷正確）
+    2. APISR 真實 ~59 ms/幀（唔係 11/21ms）；pipeline 只加約 10ms → 冇「44ms 開銷」可撈
+    3. MIOpen conv 效率只係 GEMM 嘅 47%，但改用 im2col+GEMM 喺同 shape 只有 29 TFLOPS（更差）
+       → 水位睇得唔食得，只能等 AMD 改善 conv kernel
+    4. 想快只剩：換更輕 model（B1 SPANPlus 54ms / AniScale2S ~33ms）或減 stage（唔要修復）
+
+每輸出幀成本（720p→1440p48，B2 路線 = RIFE + APISR）：
+    APISR 2x               59 ms
+    RIFE                   4 ms
+    IO／轉換／同步／編碼    ~3–10 ms
+    合計                    ~70 ms（60 秒片實測 70.7 ms/幀）
+GPU 算力：conv 64ch 3×3 720p = 58.8 TFLOPS（GEMM 124.4）｜APISR 44.5 TFLOPS
+放大模型速度：AniScale2S 37.4 / Ani4Kv2 37.2 / SPANPlus V3 49.0 / APISR 64.2 ms（118 幀比較）
+已排除：fp8、SWMMAC、bf16、batching、fast_mode、MIGraphX/ORT、WSL、AMF、TunableOp、torch.compile
+
+
+========================================
+【D. 引擎 A/B（2026-12-11，B2 路線、同一條 60 秒片、wall-clock）】
+========================================
+    native engine（自己寫）   210.1s  → 70.7 ms/幀  → 全集 ~32.2 小時
+    RVE 2.4.1 backend         225.2s  → 75.8 ms/幀  → 全集 ~34.6 小時
+    輸出規格一致：61.9s / HEVC Main10 / 1440p（63.0MB vs 62.3MB）
+    → native 快 7%（唔係之前講嘅 1.35–1.9×；嗰啲係短片受啟動開銷影響嘅假象）
+    仍然值得用 native：快 7%、無子進程、無 passA、可加 edge AA／讓路 sleep／快取工具
+
+
+========================================
+【E. 量測工具陷阱（做實驗前必讀）】
+========================================
+E1. stage timer 冇 torch.cuda.synchronize() → 數字不可信
+    （曾量到「修復 1.3ms」實際 32.8ms：時間全部歸入最後 block 嘅階段）
+E2. 隔離測試要控制輸出幀數一致
+    （冇插幀組合只出 118 幀、有插幀出 235 幀 → 相減得出假「互動損耗 25%」）
+E3. CUDA events 捉唔到 MIOpen 工作（跑喺另一條 stream）
+    → event-based 一律低估約 5 倍（曾量到 10.8ms「等效 243 TFLOPS」＝物理不可能）
+    → 一律用 wall-clock + torch.cuda.synchronize()
+E4. per-stage 計時（rife/up）冇 synchronize 會互相偷時間
+    （60 秒 A/B 曾報 rife 7.2s / up 190.4s；實為 rife ~12s / up ~185s）
+    → v0.5.3 起 debug 模式已於每個 stage 前後 synchronize
+E5. 短片段對比會被模型載入開銷污染
+    （30 秒片 vs 60 秒片：同一 A/B 由「快 1.9×」變「快 7%」）
+    → 引擎級對比至少用 60 秒片
+
+
+================================================================================
+FIX-8（v0.5.17）：render 完但冇最終輸出檔，App 仍然報 Done
+================================================================================
+個案：job 20261212_103328（「only my railgun」歌ってみた【＊なみりん】.mp4）
+      state=done、passB_000.mkv = 1920x1080@60fps / 250.9s、但輸出檔唔存在。
+
+根因：pipeline.run() 尾段 remux 要讀「原本嘅輸入檔」去 copy 音軌；
+      原檔被移走 → remux 失敗 → 但 job.json 已經寫住 done（尾段失敗冇更新 state）。
+
+修法：
+  1. concat/remux 全部包在 try/except，任何失敗 → state=failed + 存檔 + re-raise
+  2. 完成前驗證 os.path.isfile(output) and size>0，否則 RuntimeError
+  3. 輸入檔唔存在 → 專用訊息（叫用戶放返原位續跑，只會重做 remux）
+  4. run() 開頭 fail fast（未 render 過任何段 + 輸入唔存在 → 即刻失敗）
+  5. concat 選檔改為「先 pass B（非 0 byte），否則 pass A」
+     （原本靠 upscale model 判斷 → native + Upscale 關必炸）
+  6. run(on_log=None) 正規化，唔再 TypeError
+
+教訓：狀態機唔可以靠「步驟行完」判斷成功，一定要驗證最終 artefact 存在。
+
+==================================================
+E. 2026-12-29 新 model／MIGX／RIFE+DRBA 失敗與風險記錄
+==================================================
+- MIGX batch 2/4（fused NV12）：compile 112/117s；18.55/39.16ms per call = 9.27/9.79ms/frame
+  vs batch1 6.51ms（慢 42–50%）。真因：MIGX 2.18 `propagate_constant` 喺 batch>1 將 bias broadcast
+  折成巨大 literal {2/4,64,360,640}（stride {1,460800,2,720}），再 fuse 成
+  `mlir_convolution_broadcast_add_tanh_add_add_mul` 單 kernel 4.28/10.22ms/call；
+  `MIGRAPHX_DISABLE_PASSES=propagate_constant` 可修，但 batch2/4 仍慢過 batch1 6–8% → 保持 batch1。
+- MIGX `hip_graph:true`（advance_backend_options）：compile 5.6s、output 同 default maxdiff 0，
+  microbench 6.50 vs 6.51ms → 冇收益，唔用。
+- DRBA div8（bypass allow-list）：12.58 vs 13.19ms/pair（慳 0.6ms）但 output max_abs 0.21 →
+  畫質風險，否決。
+- Batched DRBA 2-pair 原型（batch encode/_cf/DRM/IFNet）：11.92 vs 13.15ms/pair（−9.4%）
+  但 output vs B1 max_abs 0.774 / mean_abs 0.0021（sparse splat boundary flips，run-to-run 唔穩定）→
+  未接入（quality risk + engine flush/scene-cut 改動大）。
+- Pipeline reorder overlap（DRBA graph default stream + MIGX ctypes internal stream）：
+  200 iterations 穩定冇 hipError，但 overlap 19.33ms vs sequential 18.62ms（更慢，爭 GPU）→ 唔採用。
+- MIOpen find NORMAL / MIOPEN_DEBUG_CONV_WINOGRAD：RIFE pair ~13.14→12.9ms（~2%）；
+  find NORMAL 已入預設（settings.py winograd_find=True + main default True），未開 DEBUG_CONV_WINOGRAD。
+- 舊 AniScale2S fp16 Winograd 曾 max_abs 0.19 / PSNR 64.5dB（勿當 V3.1 一樣）；V3.1 Sharp1 Balanced
+  已驗 raw max_abs 0.005–0.011 / proxy Δ≈0 → 安全。
+- 失敗／勿重試：MIGX zero-copy pointer / offload_copy=False 約 20 runs 後 GPU hang；
+  pinned MIGX staging 「already mapped」毒化 HIP context；非 default torch stream + MIGX 會間歇
+  hipErrorLaunchFailure（Phase C 已驗）；ROCm 10.2 wheel 喺 gfx1201 hipErrorInvalidKernelFile；
+  hevc_amf 同 HIP compute 並行會 GPU hang。
