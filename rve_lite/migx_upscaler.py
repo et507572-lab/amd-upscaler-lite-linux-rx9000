@@ -41,11 +41,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# Winograd ON by default for MIGX fp16 upscales (2026-12-29: V3.1 Sharp1 Balanced
-# raw fp16 diff vs non-Winograd max_abs 0.005, mean_abs 0.0002, diff-PSNR ~69dB;
+# Winograd OFF by default for MIGX fp16 upscales (2026-12-30 A/B: forced on
+# is 11–20% slower). Earlier 2026-12-29 note: V3.1 Sharp1 Balanced raw fp16
+# diff vs non-Winograd max_abs 0.005, mean_abs 0.0002, diff-PSNR ~69dB;
 # quality proxy identical; cache key includes the wino flag). Set env
-# MIGRAPHX_ENABLE_WINOGRAD=0 or settings migx_winograd=false to disable.
-os.environ.setdefault("MIGRAPHX_ENABLE_WINOGRAD", "1")
+# MIGRAPHX_ENABLE_WINOGRAD=1 or settings migx_winograd=true to opt in.
+os.environ.setdefault("MIGRAPHX_ENABLE_WINOGRAD", "0")
 
 
 class MIGXUp:
@@ -206,7 +207,9 @@ class _UpNV12(nn.Module):
         V = torch.clamp(128.0 + 224.0 * ((rn - Yn) / 1.5748), 0.0, 255.0)
         U = F.avg_pool2d(U, 2)
         V = F.avg_pool2d(V, 2)
-        UV = torch.stack([U, V], dim=3).reshape(n_, sh // 2, sw)
+        # dim=-1 interleaves U,V per sample (dim=3 put the axis before W/2:
+        # each row was [all U | all V] -> chroma scrambled). Fixed 2026-12-30.
+        UV = torch.stack([U, V], dim=-1).reshape(n_, sh // 2, sw)
         return torch.cat([Y.reshape(n_, sh * sw).to(torch.uint8),
                           UV.to(torch.uint8).reshape(n_, (sh // 2) * sw)], dim=1)
 

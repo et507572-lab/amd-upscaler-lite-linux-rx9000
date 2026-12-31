@@ -20,3 +20,9 @@ def test_dotted_set_get(tmp_path):
     s.set("encoder.quality", 16.5)
     s2 = Settings(str(tmp_path / "s.json"))
     assert s2.get("encoder.quality") == 16.5
+
+
+def test_drba_div_default_is_2(tmp_path):
+    s = Settings(str(tmp_path / "s.json"))
+    assert s.data["rife_drba_div"] == 2
+    assert DEFAULTS["rife_drba_div"] == 2

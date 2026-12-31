@@ -130,6 +130,8 @@ def warp(ten_input, ten_flow, ten_flow_div, backwarp_ten_grid):
     ten_vertical = ten_flow[:, 1:2] / ten_flow_div[1]
     grid = torch.cat((ten_horizontal, ten_vertical), 1)
     grid = (backwarp_ten_grid + grid).permute(0, 2, 3, 1)
+    if ten_input.dtype in (torch.float16, torch.bfloat16):
+        grid = grid.to(ten_input.dtype)     # keep warp in half (fp32 math → final cast)
     out = F.grid_sample(ten_input, grid, mode="bilinear", padding_mode="border",
                         align_corners=True)
     return out
@@ -363,6 +365,13 @@ class Frame10:
         self.device = device
         self.dtype = {"bf16": torch.bfloat16, "fp16": torch.float16,
                       "fp32": torch.float32}[dtype_str]
+        # Store weights in the working dtype once (the DRBA path previously
+        # kept fp32 weights while Frame10 claimed "fp16", so the whole graph
+        # silently ran fp32). A no-op when the caller already cast the model.
+        p0 = next(model.parameters(), None)
+        if (p0 is not None and p0.dtype == torch.float32
+                and self.dtype in (torch.float16, torch.bfloat16)):
+            model.to(dtype=self.dtype)
         self.ensemble = ensemble
         self.fast_mode = fast_mode
         self.grid_cache = {}
@@ -398,11 +407,10 @@ class Frame10:
         ten_flow_div, grid = self._grids(ph, pw)
         ts = torch.full((bsz, 1, ph, pw), t, device=dev, dtype=torch.float32)
 
-        f0 = self.model.encode(a_pad) if self.model.use_encode else None
-        f1 = self.model.encode(b_pad) if self.model.use_encode else None
-
         use_autocast = self.dtype != torch.float32 and dev.type == "cuda"
         with torch.autocast("cuda", dtype=self.dtype, enabled=use_autocast):
+            f0 = self.model.encode(a_pad) if self.model.use_encode else None
+            f1 = self.model.encode(b_pad) if self.model.use_encode else None
             n = len(self.model.blocks)
             if self.fast_mode:
                 self.model.scale_list = [2.0 ** (n - 2 - i) for i in range(n - 1)] + [1.0]

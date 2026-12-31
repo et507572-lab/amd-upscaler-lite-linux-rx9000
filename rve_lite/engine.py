@@ -87,8 +87,9 @@ class Engine:
 
     def __init__(self, log=print, vram_fraction=0.80, frame_yield_ms=0.0,
                  low_priority=True, rife_batch_pairs=1, edge_aa=0.0,
-                 debug_timing=False, gpu_id=None, nv12_buffers=2):
+                 debug_timing=False, gpu_id=None, nv12_buffers=2, span_nhwc=False):
         self.log = log
+        self.span_nhwc = bool(span_nhwc)
         if gpu_id is not None and int(gpu_id) >= 0:
             try:
                 torch.cuda.set_device(int(gpu_id))
@@ -169,11 +170,20 @@ class Engine:
             pass
         return None
 
-    def _upscaler(self, path, use_migraphx=False, migx_tune="default"):
-        key = (path, bool(use_migraphx), migx_tune)   # torch and MIGX wrappers are distinct
+    def _upscaler(self, path, use_migraphx=False, migx_tune="default", span_nhwc=False):
+        key = (path, bool(use_migraphx), migx_tune, bool(span_nhwc))
         if key not in self._up_cache:
             if str(path).lower().endswith(".onnx"):
                 if use_migraphx:
+                    if span_nhwc:
+                        try:
+                            from .span_upscaler import SpanNHWCUpscaler
+                            m = SpanNHWCUpscaler(path)
+                            self.log("[span] custom NHWC kernels 啟用 (720p→1440p)")
+                            self._up_cache[key] = m
+                            return m
+                        except Exception as e:  # noqa: BLE001 - never fatal
+                            self.log(f"[span] span_nhwc init failed ({e}); fallback MIGX")
                     from .migx_upscaler import MIGXNV12Onnx
                     try:
                         m = MIGXNV12Onnx(path, tune=migx_tune)
@@ -205,7 +215,8 @@ class Engine:
     # ---------- segment render ----------
     def render(self, src, out, *, rife_path=None, upscale_path=None, restorations=(),
                factor=2, ensemble=False, encoder_args="", on_progress=None,
-               stop_flag=None, out_scale=2.0, dedup_mse=0, dedup_up=True, dedup_rife=True,
+               stop_flag=None, out_scale=2.0, dedup_mse=0, dedup_mse_rife=None,
+               dedup_up=True, dedup_rife=True,
                use_migraphx=False, migx_tune="default",
                rife_drba=False, rife_drba_div=2):
         info = probe(src)
@@ -227,7 +238,13 @@ class Engine:
                 self.log("[migx] %s (input %dx%d, tune=%s)" % (
                     "on" if use_mig else "off — below %dp cross-over, torch fp16" % MIGX_MIN_H,
                     W, H, migx_tune))
-            up = self._upscaler(upscale_path, use_migraphx=use_mig, migx_tune=migx_tune)
+            span_ok = (self.span_nhwc and use_mig
+                       and str(upscale_path).lower().endswith(".onnx")
+                       and (W, H) == (1280, 720))
+            if self.span_nhwc and use_mig and upscale_path and not span_ok:
+                self.log("[span] span_nhwc 只支援 1280x720 → fallback MIGX")
+            up = self._upscaler(upscale_path, use_migraphx=use_mig, migx_tune=migx_tune,
+                                span_nhwc=span_ok)
         # NV12-direct: the MIGX graph does upscale + BT.709 + uint8 in one go
         # and returns NV12 frame bytes; the engine fills the pinned encoder
         # slot straight from host memory (no to_nv12, no 44MB fp32 round trip,
@@ -283,10 +300,18 @@ class Engine:
         q_out = queue.Queue(maxsize=16)
         DONE = object()
         stat = {"frames": 0, "t_rife": 0.0, "t_up": 0.0, "t_rest": 0.0,
-                "error": "", "read_error": ""}
+                "error": "", "read_error": "",
+                "n_rife": 0, "n_upf": 0, "n_dup": 0, "t_put": 0.0,
+                "t_wr_write": 0.0, "t_wr_ev": 0.0, "t_join": 0.0, "t_encwait": 0.0}
         t_start = time.perf_counter()
 
-        need_l4 = (dedup_mse > 0) or has_drba
+        if dedup_mse_rife is None:   # back-compat: one threshold for both stages
+            dedup_mse_rife = dedup_mse if dedup_rife else 0
+        if not dedup_up:
+            dedup_mse = 0
+        if not dedup_rife:
+            dedup_mse_rife = 0
+        need_l4 = (dedup_mse > 0 or dedup_mse_rife > 0) or has_drba
 
         # ---- pinned input ring + non-blocking H2D ----
         # Reader fills a pinned host buffer (instead of a pageable numpy frame)
@@ -343,11 +368,17 @@ class Engine:
                     if isinstance(it, tuple):
                         idx, ev, view = it
                         if ev is not None:
+                            _t0 = time.perf_counter()
                             ev.synchronize()    # wait for the async pinned copy
+                            stat["t_wr_ev"] += time.perf_counter() - _t0
+                        _t0 = time.perf_counter()
                         wr.stdin.write(view)
+                        stat["t_wr_write"] += time.perf_counter() - _t0
                         _release_ref(idx)       # buffer reusable again
                     else:
+                        _t0 = time.perf_counter()
                         wr.stdin.write(it)      # plain bytes (legacy path)
+                        stat["t_wr_write"] += time.perf_counter() - _t0
                     stat["frames"] += 1
                     if on_progress and stat["frames"] % 8 == 0:
                         el = time.perf_counter() - t_start
@@ -369,6 +400,14 @@ class Engine:
 
         dbg = {}
         debug = bool(self.debug_timing)
+
+        def _qput(o):
+            if debug:
+                _t0 = time.perf_counter()
+                q_out.put(o)
+                stat["t_put"] += time.perf_counter() - _t0
+            else:
+                q_out.put(o)
 
         def _dbg(k, t0):
             if debug:
@@ -425,7 +464,7 @@ class Engine:
             """Queue a duplicate of an already-encoded frame (dedup path)."""
             with slot_cv:
                 slot_refs[item[0]] += 1
-            q_out.put(item)
+            _qput(item)
 
         def to_nv12(t):
             """t: (N,3,H,W) float 0-1 on GPU -> [(idx, ev, view)] NV12 frames.
@@ -443,7 +482,10 @@ class Engine:
             V = (128.0 + 224.0 * ((rn - Yn) / 1.5748)).clamp(0, 255)
             U = F.avg_pool2d(U, 2)
             V = F.avg_pool2d(V, 2)
-            UV = torch.stack([U, V], dim=3).reshape(
+            # dim=-1 (last axis) interleaves U,V per sample. dim=3 inserted the
+            # axis before W/2 -> each row became [all U | all V] = chroma was
+            # scrambled (colour collapse). Fixed 2026-12-30.
+            UV = torch.stack([U, V], dim=-1).reshape(
                 t.shape[0], 1, t.shape[2] // 2, t.shape[3]).to(torch.uint8)
             gpu = torch.cat([Y.flatten(1), UV.flatten(1)], dim=1)
             # `gpu` is allocated on the compute stream but read asynchronously on
@@ -563,6 +605,7 @@ class Engine:
         src_frames = 0
 
         def _call_interp(pa, pb, t, reset=False):
+            stat["n_rife"] += 1
             if hasattr(fr, "supports_reset"):
                 return fr.interp(pa, pb, t, reset=reset)
             return fr.interp(pa, pb, t)
@@ -576,7 +619,7 @@ class Engine:
             else:
                 a = torch.cat([p[0] for p in pair_buf])
                 b = torch.cat([p[1] for p in pair_buf])
-            has_dup = any(p[2] for p in pair_buf)
+            has_dup_rife = any(p[3] for p in pair_buf)
             mids = []
             if fr is not None:
                 self._syncd()
@@ -586,10 +629,10 @@ class Engine:
                         mids = []
                         with torch.inference_mode():
                             for i in range(1, n):
-                                if has_dup and dedup_rife:
-                                    # 只補幀: dup pairs skip RIFE, mid = copy of pb
-                                    for k, (_pa, pb, fl, cut) in enumerate(pair_buf):
-                                        if fl:
+                                if has_dup_rife:
+                                    # pair-level RIFE dedup: skip only the dup pairs
+                                    for k, (_pa, pb, _dup_up, dup_rife, cut) in enumerate(pair_buf):
+                                        if dup_rife:
                                             if hasattr(fr, "reset"):
                                                 fr.reset()  # skipped pair: stream broke
                                             mids.append(pb)
@@ -597,8 +640,9 @@ class Engine:
                                             mids.append(_call_interp(_pa, pb, i / n, reset=cut))
                                 elif has_drba and len(pair_buf) == 1:
                                     p = pair_buf[0]
-                                    mids.append(_call_interp(p[0], p[1], i / n, reset=p[3]))
+                                    mids.append(_call_interp(p[0], p[1], i / n, reset=p[4]))
                                 else:
+                                    stat["n_rife"] += 1
                                     mids.append(fr.interp(a, b, i / n))
                         break
                     except torch.AcceleratorError:
@@ -615,17 +659,21 @@ class Engine:
                 stat["t_rife"] += time.perf_counter() - t0
             self._syncd()
             t0 = time.perf_counter()
-            for k, (_pa, pb, fl, _cut) in enumerate(pair_buf):
-                if fl and dedup_up and not dedup_rife and prev_up is not None:
-                    # 只放大: RIFE ran, upscale skipped → copy prev_up
+            for k, (_pa, pb, dup_up, _dup_rife, _cut) in enumerate(pair_buf):
+                if dup_up and prev_up is not None:
+                    pass
+                    # upscale dedup: RIFE ran (or also skipped), upscale copies prev_up
                     for _ in range(n):
+                        stat["n_dup"] += 1
                         _put_copy(prev_up)
                 else:
                     for m in mids:
                         for o in upscale_frames(m[k:k + 1]):
-                            q_out.put(o)
+                            stat["n_upf"] += 1
+                            _qput(o)
                     for o in upscale_frames(pb):
-                        q_out.put(o)
+                        stat["n_upf"] += 1
+                        _qput(o)
                         _set_prev(o)  # last upscaled pb, for dedup copy
             self._syncd()
             stat["t_up"] += time.perf_counter() - t0
@@ -644,18 +692,26 @@ class Engine:
             src_frames += 1
             # dedup: duplicate frame → per mode. 兩個: skip all, copy prev_up.
             # 只放大/只補幀: pair flagged, flush_pairs skips the chosen stage.
-            is_dup = False
-            if dedup_mse > 0 and not first and prev_l4 is not None and _mse(l4, prev_l4) < dedup_mse:
+            is_dup_up = is_dup_rife = False
+            if not first and prev_l4 is not None and (dedup_mse > 0 or dedup_mse_rife > 0):
+                mse = _mse(l4, prev_l4)
+                if dedup_mse > 0 and mse < dedup_mse:
+                    is_dup_up = True       # upscale stage may copy prev_up
+                if dedup_mse_rife > 0 and mse < dedup_mse_rife:
+                    is_dup_rife = True     # RIFE stage may skip interpolation
+            if is_dup_up and is_dup_rife:
+                # both stages skip: copy last upscaled frame, no H2D copy
                 dedup_skipped += 1
-                if dedup_rife and dedup_up:
-                    for _ in range(n):
-                        _put_copy(prev_up)
-                    if has_drba:
-                        fr.reset()  # skipped pair: DRBA stream no longer continuous
-                    in_free.put(slot)    # no H2D copy was launched for this frame
-                    prev_l4 = l4
-                    continue
-                is_dup = True
+                for _ in range(n):
+                    stat["n_dup"] += 1
+                    _put_copy(prev_up)
+                if has_drba:
+                    fr.reset()  # skipped pair: DRBA stream no longer continuous
+                in_free.put(slot)    # no H2D copy was launched for this frame
+                prev_l4 = l4
+                continue
+            if is_dup_up or is_dup_rife:
+                dedup_skipped += 1
             # Scene-cut check on CPU (1/8 luma of the already-computed l4). Plain
             # RIFE ignores it. A mean-abs-diff alone is too trigger-happy: fast/
             # bright anime motion can sit at ~10-13/255 every frame, while real
@@ -681,14 +737,15 @@ class Engine:
             if first:
                 t0 = time.perf_counter()
                 for o in upscale_frames(cur):
-                    q_out.put(o)
+                    stat["n_upf"] += 1
+                    _qput(o)
                     _set_prev(o)
                 _dbg("emit_first", t0)
                 first = False
                 prev = cur
                 prev_l4 = l4
                 continue
-            pair_buf.append((prev, cur, is_dup, is_cut))
+            pair_buf.append((prev, cur, is_dup_up, is_dup_rife, is_cut))
             prev = cur
             prev_l4 = l4
             if len(pair_buf) >= self.rife_batch_pairs:
@@ -703,12 +760,16 @@ class Engine:
         flush_pairs()
 
         q_out.put(DONE)
+        _t0 = time.perf_counter()
         tw.join()
+        stat["t_join"] = time.perf_counter() - _t0
         try:
             wr.stdin.close()
         except OSError:
             pass
+        _t0 = time.perf_counter()
         rc = wr.wait()
+        stat["t_encwait"] = time.perf_counter() - _t0
         try:
             rd.stdout.close()
         except OSError:
@@ -728,7 +789,11 @@ class Engine:
             self.log("[engine][debug] wall %.1fs | processed %d/%d frames (skipped %d) | per-frame ms: "
                      % (wall, fr_n, src_frames, dedup_skipped)
                      + " ".join("%s=%.1f" % (k, v / fr_n * 1000)
-                                for k, v in sorted(parts, key=lambda kv: -kv[1])))
+                                for k, v in sorted(parts, key=lambda kv: -kv[1]))
+                     + " | calls rife=%d upf=%d dupcopy=%d | wait: put %.2fs wr_write %.2fs wr_ev %.2fs join %.2fs enc_wait %.2fs"
+                     % (stat["n_rife"], stat["n_upf"], stat["n_dup"],
+                        stat["t_put"], stat["t_wr_write"], stat["t_wr_ev"],
+                        stat["t_join"], stat["t_encwait"]))
         if stat["error"]:
             raise RuntimeError(f"encoder write failed: {stat['error']}")
         if stat["read_error"]:

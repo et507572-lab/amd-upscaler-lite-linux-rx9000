@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from . import __version__
 from . import caches
 from . import models_registry as mr
 from . import pipeline
@@ -156,7 +157,7 @@ class MainWindow(QMainWindow):
         self.stop_flag = threading.Event()
         self.player = None
         self._loading = True
-        self.setWindowTitle("RVE-Lite")
+        self.setWindowTitle(f"RVE-Lite v{__version__}")
         self.resize(1280, 800)
         self._probe_cache = {}       # path -> info (probe once per file)
         self._job_plan = None        # (seg_frames, total_segments) for global progress
@@ -394,12 +395,12 @@ class MainWindow(QMainWindow):
             "libx265 = 穩定（建議）｜av1_amf = AMD 硬件 AV1（編碼 5.9× 快，但有色彩標籤問題）｜"
             "hevc_amf = AMD 硬件 HEVC，寫檔快 ~9x，"
             "但實測同 ROCm 運算同時跑會令顯示驅動閃退（hipErrorLaunchFailure）\n"
-            "AMF 嘅 quality 值會當作 QP（唔同 x265 CRF）：想同 x265 crf18 相若大小，"
-            "av1_amf 用 QP≈34、hevc_amf 用 QP≈16")
+            "AMF 嘅 quality 值會當作 QP（唔同 x265 CRF）：想同 x265 crf16 相若大小，"
+            "av1_amf 用 QP≈32、hevc_amf 用 QP≈14")
         self.cmb_speed = QComboBox(); self.cmb_speed.addItems(PRESETS)
         self.spin_quality = QDoubleSpinBox()
         self.spin_quality.setRange(10.0, 40.0); self.spin_quality.setSingleStep(0.1)
-        self.spin_quality.setDecimals(1); self.spin_quality.setValue(18.0)
+        self.spin_quality.setDecimals(1); self.spin_quality.setValue(16.0)
         self.cmb_container = QComboBox(); self.cmb_container.addItems(CONTAINERS)
         self.cmb_pixfmt = QComboBox(); self.cmb_pixfmt.addItems(PIX_FMTS)
         self.cmb_audio = QComboBox(); self.cmb_audio.addItems(AUDIO_ENCODERS)
@@ -453,8 +454,8 @@ class MainWindow(QMainWindow):
         self.cmb_drba_div.setToolTip(
             "DRBA 內部 flow/DRM 解像度：\n"
             "1 = 全解像度（最準，最慢）\n"
-            "2 = 1/2 解像度（平衡）\n"
-            "4 = 1/4 解像度（預設，最快，近似較多）"
+            "2 = 1/2 解像度（預設，平衡）\n"
+            "4 = 1/4 解像度（最快，近似較多）"
         )
         drba_row.addWidget(self.cmb_drba_div)
         drba_row.addStretch(1)
@@ -465,6 +466,19 @@ class MainWindow(QMainWindow):
         self.chk_alloc = QCheckBox("expandable_segments allocator（實驗：ROCm 未實測，重開 app 生效）")
         self.chk_wino = QCheckBox("Winograd 調優（完整 find，含 Winograd kernel；首次較慢，重開 app 生效）")
         self.chk_migx = QCheckBox("MIGraphX fp16 upscale（v2：NV12 一體化 ctypes，實測快 ~30%；720p+ 用，細幀／失敗自動 fallback torch fp16）")
+        self.chk_span = QCheckBox("自訂 SPAN NHWC kernels（預設開；只支援 1280×720＋AnimeJaNai SPAN ONNX，其他解像度／模型自動 fallback MIGX）")
+        self.chk_span.setToolTip(
+            "自訂 HIP SPAN NHWC upscaler：\n"
+            "只支援 1280×720 輸入＋AnimeJaNai Balanced SPAN ONNX（8×64）\n"
+            "其他解像度／模型／結構不符 → 自動 fallback MIGX\n"
+            "MIGraphX 未開時此選項唔生效"
+        )
+        self.chk_debug_timing = QCheckBox("Debug timing（log 每階段 ms／wait 明細；會加同步、稍慢）")
+        self.chk_debug_timing.setToolTip(
+            "開時 engine 額外 log [engine][debug]：各階段 per-frame ms、\n"
+            "rife/up 呼叫次數、put／wr_write／enc_wait 等待時間；\n"
+            "診斷用，日常渲染可關"
+        )
         tune_row = QHBoxLayout()
         tune_row.addWidget(QLabel("MIGraphX 調優（use_migraphx 開先有效；exhaustive 編譯較慢）"))
         self.cmb_migx_tune = QComboBox()
@@ -488,7 +502,7 @@ class MainWindow(QMainWindow):
         sharp_row.addStretch(1)
         v.addLayout(sharp_row)
         dedup_row = QHBoxLayout()
-        dedup_row.addWidget(QLabel("Dedup MSE 值（duplicate 幀偵測閾值；0 = 關）"))
+        dedup_row.addWidget(QLabel("Dedup MSE（放大階段；0 = 關）"))
         self.spin_dedup_mse = QSpinBox()
         self.spin_dedup_mse.setRange(0, 100); self.spin_dedup_mse.setSingleStep(5)
         self.spin_dedup_mse.setValue(20)
@@ -503,6 +517,21 @@ class MainWindow(QMainWindow):
         dedup_row.addWidget(self.spin_dedup_mse)
         dedup_row.addStretch(1)
         v.addLayout(dedup_row)
+        dfg_row = QHBoxLayout()
+        dfg_row.addWidget(QLabel("Dedup MSE（補幀 RIFE 階段；0 = 唔 dedup 補幀）"))
+        self.spin_dedup_mse_rife = QSpinBox()
+        self.spin_dedup_mse_rife.setRange(0, 100)
+        self.spin_dedup_mse_rife.setSingleStep(1)
+        self.spin_dedup_mse_rife.setValue(1)
+        self.spin_dedup_mse_rife.setToolTip(
+            "補幀（RIFE）階段專用的重複門檻（1/4 luma MSE，同放大門檻分開）：\n"
+            "0 = 唔 dedup 補幀\n"
+            "1 = 最嚴格（只跳幾乎完全相同）\n"
+            "3 = 約同放大門檻一致\n"
+            "數值越細越保守")
+        dfg_row.addWidget(self.spin_dedup_mse_rife)
+        dfg_row.addStretch(1)
+        v.addLayout(dfg_row)
         dmode_row = QHBoxLayout()
         dmode_row.addWidget(QLabel("Dedup 模式"))
         self.cmb_dedup_mode = QComboBox()
@@ -532,10 +561,13 @@ class MainWindow(QMainWindow):
         btn_test.clicked.connect(self.quick_test10s)
         btn_resume = QPushButton("手動續跑（揀 job 資料夾）")
         btn_resume.clicked.connect(self.manual_resume)
+        btn_reset = QPushButton("還原預設設定")
+        btn_reset.setToolTip("將設定還原為程式預設（保留最近工作紀錄 last_jobs）")
+        btn_reset.clicked.connect(self.reset_defaults)
         for wd in (self.chk_tiling, self.cmb_tile, self.chk_ensemble, self.spin_gpu,
                    self.chk_keep, self.chk_safe_cache, self.chk_alloc, self.chk_wino,
-                   self.chk_migx,
-                   self.lbl_cache, btn_clear, btn_test, btn_resume):
+                   self.chk_migx, self.chk_span, self.chk_debug_timing,
+                   self.lbl_cache, btn_clear, btn_test, btn_resume, btn_reset):
             v.addWidget(wd)
         # DRBA row goes right below ensemble
         idx_ens = v.indexOf(self.chk_ensemble)
@@ -547,7 +579,8 @@ class MainWindow(QMainWindow):
         self._adv_page = w
         self.tabs.currentChanged.connect(self._on_tab_changed)
         for wd in (self.chk_tiling, self.chk_ensemble, self.chk_drba, self.chk_keep,
-                   self.chk_safe_cache, self.chk_alloc, self.chk_wino, self.chk_migx):
+                   self.chk_safe_cache, self.chk_alloc, self.chk_wino, self.chk_migx,
+                   self.chk_span, self.chk_debug_timing):
             wd.toggled.connect(self._on_settings_changed)
         self.chk_drba.toggled.connect(self._apply_drba_state)
         self.chk_migx.toggled.connect(self._apply_migx_state)
@@ -557,6 +590,7 @@ class MainWindow(QMainWindow):
         self.cmb_edge_aa.currentIndexChanged.connect(self._on_settings_changed)
         self.spin_sharp.valueChanged.connect(self._on_settings_changed)
         self.spin_dedup_mse.valueChanged.connect(self._on_settings_changed)
+        self.spin_dedup_mse_rife.valueChanged.connect(self._on_settings_changed)
         self.cmb_dedup_mode.currentIndexChanged.connect(self._on_settings_changed)
         self.cmb_yield.currentIndexChanged.connect(self._on_settings_changed)
         self.spin_gpu.valueChanged.connect(self._on_settings_changed)
@@ -591,7 +625,9 @@ class MainWindow(QMainWindow):
         e = d.get("encoder", {})
         self._select(self.cmb_video, e.get("video"))
         self._select(self.cmb_speed, e.get("speed"))
-        self.spin_quality.setValue(float(e.get("quality", 18.0)))
+        qv = float(e.get("quality", 16.0))
+        self.spin_quality.setRange(min(10.0, qv), max(40.0, qv))
+        self.spin_quality.setValue(qv)
         self._select(self.cmb_container, e.get("container"))
         self._select(self.cmb_pixfmt, e.get("pix_fmt"))
         self._select(self.cmb_audio, e.get("audio"))
@@ -602,10 +638,10 @@ class MainWindow(QMainWindow):
         self.chk_ensemble.setChecked(bool(d.get("ensemble")))
         self.chk_drba.setChecked(bool(d.get("rife_drba", True)))
         try:
-            _drv = int(d.get("rife_drba_div", 4) or 4)
+            _drv = int(d.get("rife_drba_div", 2) or 2)
         except (TypeError, ValueError):
             _drv = 4
-        self._select(self.cmb_drba_div, str(_drv if _drv in (1, 2, 4) else 4))
+        self._select(self.cmb_drba_div, str(_drv if _drv in (1, 2, 4) else 2))
         self._apply_drba_state()
         self.spin_gpu.setValue(float(d.get("pytorch_gpu_id", 0)))
         self.chk_keep.setChecked(bool(d.get("keep_intermediate", True)))
@@ -613,11 +649,14 @@ class MainWindow(QMainWindow):
         self.chk_alloc.setChecked(bool(d.get("alloc_expandable", False)))
         self.chk_wino.setChecked(bool(d.get("winograd_find", False)))
         self.chk_migx.setChecked(bool(d.get("use_migraphx", True)))
+        self.chk_span.setChecked(bool(d.get("span_nhwc", True)))
+        self.chk_debug_timing.setChecked(bool(d.get("debug_timing", False)))
         self._select(self.cmb_migx_tune, d.get("migx_tune", "default"))
         aa = float(d.get("edge_aa", 0.0) or 0.0)
         self._select(self.cmb_edge_aa, "關" if aa <= 0 else f"{aa:.2f}")
         self.spin_sharp.setValue(int(d.get("sharp", 100) or 0))
         self.spin_dedup_mse.setValue(int(d.get("dedup_mse", 20) or 0))
+        self.spin_dedup_mse_rife.setValue(int(d.get("dedup_mse_rife", 1) or 0))
         self._select(self.cmb_dedup_mode, d.get("dedup_mode", "兩個"))
         yld = float(d.get("frame_yield_ms", 0.0) or 0.0)
         self._select(self.cmb_yield, "關 (0 ms)" if yld <= 0 else f"{yld:.0f} ms")
@@ -640,8 +679,12 @@ class MainWindow(QMainWindow):
         if value is None:
             return
         idx = combo.findText(str(value))
-        if idx >= 0:
-            combo.setCurrentIndex(idx)
+        if idx < 0:
+            # legacy / hand-edited value not in the list: add it instead of
+            # silently showing item 0 (keeps the saved value intact)
+            combo.addItem(str(value))
+            idx = combo.count() - 1
+        combo.setCurrentIndex(idx)
 
     def _apply_interp_state(self):
         """Interpolate 未開 → factor 無意義，反灰（同開關一致）。"""
@@ -664,8 +707,8 @@ class MainWindow(QMainWindow):
             ("" if on else "DRBA 未開 → 呢個解像度唔生效\n") +
             "DRBA 內部 flow/DRM 解像度：\n"
             "1 = 全解像度（最準，最慢）\n"
-            "2 = 1/2 解像度（平衡）\n"
-            "4 = 1/4 解像度（預設，最快，近似較多）"
+            "2 = 1/2 解像度（預設，平衡）\n"
+            "4 = 1/4 解像度（最快，近似較多）"
         )
 
     def _apply_migx_state(self, on=None):
@@ -673,6 +716,16 @@ class MainWindow(QMainWindow):
             on = self.chk_migx.isChecked()
         self.cmb_migx_tune.setEnabled(on)
         self.cmb_migx_tune.setToolTip("" if on else "MIGraphX 未開 → 調優選項唔生效")
+        if hasattr(self, "chk_span"):
+            self.chk_span.setEnabled(on)
+            if on:
+                self.chk_span.setToolTip(
+                    "自訂 HIP SPAN NHWC upscaler：\n"
+                    "只支援 1280×720 輸入＋AnimeJaNai Balanced SPAN ONNX（8×64）\n"
+                    "其他解像度／模型／結構不符 → 自動 fallback MIGX\n"
+                    "MIGraphX 未開時此選項唔生效")
+            else:
+                self.chk_span.setToolTip("MIGraphX 未開 → span_nhwc 唔生效（fallback torch fp16）")
 
     def _apply_tiling_state(self, on=None):
         if on is None:
@@ -681,10 +734,20 @@ class MainWindow(QMainWindow):
         self.cmb_tile.setToolTip("" if on else "Tiling 未開 → 磚大細唔生效")
 
     def _apply_dedup_state(self, *_):
-        on = self.cmb_dedup_mode.currentText() != "關"
-        self.spin_dedup_mse.setEnabled(on)
+        mode = self.cmb_dedup_mode.currentText()
+        up_on = mode in ("只放大", "兩個")
+        rife_on = mode in ("只補幀", "兩個")
+        self.spin_dedup_mse.setEnabled(up_on)
+        self.spin_dedup_mse_rife.setEnabled(rife_on)
+        self.spin_dedup_mse_rife.setToolTip(
+            ("" if rife_on else f"Dedup 模式「{mode}」→ 補幀門檻唔生效\n") +
+            "補幀（RIFE）階段專用的重複門檻（1/4 luma MSE，同放大門檻分開）：\n"
+            "0 = 唔 dedup 補幀\n"
+            "1 = 最嚴格（只跳幾乎完全相同）\n"
+            "3 = 約同放大門檻一致\n"
+            "數值越細越保守")
         self.spin_dedup_mse.setToolTip(
-            ("" if on else "Dedup 模式 = 關 → 呢個門檻唔生效\n") +
+            ("" if up_on else f"Dedup 模式「{mode}」→ 放大門檻唔生效\n") +
             "Dedup MSE 閾值（duplicate 幀偵測）：\n"
             "0 = 關（唔 skip duplicate）\n"
             "5 = 極嚴格（幾乎零 ghosting，可跳少）\n"
@@ -702,13 +765,14 @@ class MainWindow(QMainWindow):
         if amf:
             self.lbl_quality.setText("Video Quality (QP)")
             self.spin_quality.setRange(0.0, 51.0)
-            tip = "AMF 用 QP 0–51（數字細 = 高畫質；av1_amf ≈34、hevc_amf ≈16 約等於 x265 CRF18）"
+            tip = "AMF 用 QP 0–51（數字細 = 高畫質；av1_amf ≈32、hevc_amf ≈14 約等於 x265 CRF16）"
             self.lbl_quality.setToolTip(tip)
             self.spin_quality.setToolTip(tip)
             self.cmb_pixfmt.setToolTip("AMF 會自動用 p010le（呢個選項會被覆蓋）")
         else:
             self.lbl_quality.setText("Video Quality (CRF)")
-            self.spin_quality.setRange(10.0, 40.0)
+            cur = float(self.spin_quality.value())
+            self.spin_quality.setRange(min(10.0, cur), max(40.0, cur))
             self.lbl_quality.setToolTip("")
             self.spin_quality.setToolTip("")
             self.cmb_pixfmt.setToolTip("")
@@ -759,10 +823,13 @@ class MainWindow(QMainWindow):
         d["winograd_find"] = self.chk_wino.isChecked()
         d["use_migraphx"] = self.chk_migx.isChecked()
         d["migx_tune"] = self.cmb_migx_tune.currentText()
+        d["span_nhwc"] = self.chk_span.isChecked()
+        d["debug_timing"] = self.chk_debug_timing.isChecked()
         txt = self.cmb_edge_aa.currentText()
         d["edge_aa"] = 0.0 if txt == "關" else float(txt)
         d["sharp"] = int(self.spin_sharp.value())
         d["dedup_mse"] = int(self.spin_dedup_mse.value())
+        d["dedup_mse_rife"] = int(self.spin_dedup_mse_rife.value())
         d["dedup_mode"] = self.cmb_dedup_mode.currentText()
         ytxt = self.cmb_yield.currentText()
         d["frame_yield_ms"] = 0.0 if ytxt.startswith("關") else float(ytxt.split()[0])
@@ -778,6 +845,22 @@ class MainWindow(QMainWindow):
             self.settings.save()
         except OSError as e:  # noqa: BLE001
             self.log(f"[settings] save failed: {e}")
+
+    def reset_defaults(self):
+        """還原預設設定（保留 last_jobs 工作紀錄）。"""
+        import copy
+        from .settings import DEFAULTS
+        keep_jobs = self.settings.data.get("last_jobs", [])
+        self._loading = True
+        try:
+            self.settings.data = copy.deepcopy(DEFAULTS)
+            self.settings.data["last_jobs"] = keep_jobs
+            self._load_settings()
+        finally:
+            self._loading = False
+        self._apply_settings()
+        self._refresh_info()
+        self.log("[ui] 已還原預設設定")
 
     # ---------- actions ----------
     def log(self, s):
@@ -868,10 +951,15 @@ class MainWindow(QMainWindow):
             self.log(f"[quicktest] cut failed: {e}")
             return
         cfg = self.settings.data
-        man = pipeline.prepare(tmp, cfg, job_dir=os.path.join(APP_DIR, "quicktest_job"))
-        self.queue_manifests = [(man, cfg)]
+        try:
+            man = pipeline.prepare(tmp, cfg, job_dir=os.path.join(APP_DIR, "quicktest_job"))
+        except Exception as e:  # noqa: BLE001
+            self.log(f"[quicktest] prepare failed: {e}")
+            return
+        # do NOT touch self.queue_manifests: the 10 s test run leaves the
+        # user's render queue (and table) intact
         self.log("[quicktest] 開始 10 秒試跑（超頻唔穩會即刻出錯）")
-        self.start_render()
+        self.start_render([(man, cfg)])
 
     def _refresh_info(self):
         if not self.current_input:
@@ -997,17 +1085,18 @@ class MainWindow(QMainWindow):
             self.lbl_eta.setText("ETA: ")
             self.progress.setValue(0)
 
-    def start_render(self):
+    def start_render(self, manifests=None):
         if self.worker and self.worker.isRunning():
             return
-        if not self.queue_manifests:
+        qms = manifests if manifests is not None else self.queue_manifests
+        if not qms:
             QMessageBox.information(self, "RVE-Lite", "Render Queue 係空的（先 Add to Render Queue）")
             return
         self._job_plan = None          # the worker reports it when each job starts
         self._seg_done = 0
         self._seg_t0 = None
         self.stop_flag.clear()
-        self.worker = PipelineWorker(list(self.queue_manifests), self.stop_flag)
+        self.worker = PipelineWorker(list(qms), self.stop_flag)
         self.worker.log.connect(self.log)
         self.worker.progress.connect(self._on_progress)
         self.worker.plan.connect(self._on_plan)
@@ -1176,6 +1265,10 @@ class MainWindow(QMainWindow):
         return str(man or "")
 
     def remove_selected_queue(self):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "RVE-Lite",
+                                    "render 進行中，唔可以移除隊列。\n請先按 Stop，等佢停咗再改。")
+            return
         rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
         if not rows:
             QMessageBox.information(self, "RVE-Lite", "先喺表入面揀要移除嘅行")

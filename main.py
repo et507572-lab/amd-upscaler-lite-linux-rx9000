@@ -30,7 +30,7 @@ def _apply_env():
         os.environ["MIOPEN_FIND_MODE"] = "NORMAL"
         print("[winograd] MIOPEN_FIND_MODE=NORMAL (full find incl. Winograd kernels)")
     if "MIGRAPHX_ENABLE_WINOGRAD" not in os.environ:
-        os.environ["MIGRAPHX_ENABLE_WINOGRAD"] = "1" if d.get("migx_winograd", True) else "0"
+        os.environ["MIGRAPHX_ENABLE_WINOGRAD"] = "1" if d.get("migx_winograd", False) else "0"
         print(f"[migx] MIGRAPHX_ENABLE_WINOGRAD={os.environ['MIGRAPHX_ENABLE_WINOGRAD']}")
 
 

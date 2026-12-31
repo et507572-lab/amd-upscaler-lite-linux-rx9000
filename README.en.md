@@ -14,7 +14,7 @@ Runs on an AMD RX 9070 XT (gfx1201) via ROCm + MIGraphX. Measured 720p → 1440p
 - **Render queue**: single file or whole folder batch, duplicate detection, remove selected, clear queue; rows marked done automatically
 - **10-second test render**: validate GPU overclock stability (refused while a render is already running)
 - **Live preview**: while rendering, the right-hand pane shows the latest rendered frame every 2 s (RVE style); optional playback after completion
-- **Encoding**: libx265 (CPU, default superfast CRF18) or AMF hardware encoding (av1_amf / hevc_amf, experimental)
+- **Encoding**: libx265 (CPU, default superfast CRF16) or AMF hardware encoding (av1_amf / hevc_amf, experimental)
 - **Settings protection**: opening the app never rewrites `settings.json`; only actual control changes are saved
 
 ## Requirements
@@ -60,14 +60,14 @@ rve_lite/
   ffmpeg_utils.py           probe / split / remux_final (bt709 tags)
   caches.py                 cache paths / clearing
 tests/                      pytest unit tests (84 passed / 5 skipped)
-更新日誌.md                  changelog (latest v0.8.1, Traditional Chinese)
+更新日誌.md                  changelog (latest v0.9.2, Traditional Chinese)
 還原說明.txt                 restore points and step-by-step rollback
 對比測試記錄.txt              benchmark history
 已知問題與失敗實驗.txt         known issues and failed experiments
 待辦事項.md                  todo list and decisions
 ```
 
-## Defaults (v0.8.x, `DEFAULTS` in `settings.py`)
+## Defaults (v0.9.x, `DEFAULTS` in `settings.py`)
 
 > A fresh install (no `settings.json`) starts from this table; the author's tuned file (mp4, no segmentation, 320k, single_pass true) stays on the desktop and is not in the repo.
 
@@ -80,14 +80,14 @@ tests/                      pytest unit tests (84 passed / 5 skipped)
 | `single_pass` | false | single-pass mode; the author's settings use true |
 | `engine` | native | native pipeline (alternative: backend) |
 | `use_migraphx` | true | MIGraphX fp16 upscale |
-| `migx_winograd` | true | Winograd (max abs diff ≤ 0.011 on V3.1) |
+| `migx_winograd` | false | Winograd (off by default: measured 11–20% slower on when forced on, 2026-12-30; set true to enable) |
 | `winograd_find` | true | `MIOPEN_FIND_MODE=NORMAL` |
-| `rife_drba` / `rife_drba_div` | true / 4 | DRBA at 1/4 resolution |
+| `rife_drba` / `rife_drba_div` | true / 2 | DRBA at 1/2 resolution |
 | `edge_aa` | 0.0 | ignored on the ONNX NV12 path |
 | `sharp` | 0 | unsharp mask % (0 = off) |
-| `dedup_mse` / `dedup_mode` | 3 / 只放大 (upscale only) | duplicate frames |
-| `segment_seconds` | 600 | 5-minute segments (0 = none; author's settings use 0) |
-| `encoder` | libx265 / superfast / CRF18 / mkv / yuv420p10le / 192k | audio and subtitle copy (author uses mp4, 320k) |
+| `dedup_mse` / `dedup_mse_rife` / `dedup_mode` | 3 / 1 / 只放大 (upscale only) | duplicate frames: separate thresholds for upscale and RIFE (0 = off for that stage); author settings use `兩個` (3 / 1) |
+| `segment_seconds` | 600 | 10-minute segments (0 = none; author's settings use 0) |
+| `encoder` | libx265 / superfast / CRF16 / mkv / yuv420p10le / 320k | audio and subtitle copy (author uses mp4) |
 | `preview_play` | true | play preview after completion |
 
 ## Measured performance (prof10: 720p → 1440p 48fps, 479 frames, x265 superfast CRF18)

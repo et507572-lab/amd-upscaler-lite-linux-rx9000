@@ -189,8 +189,16 @@ class DrbaOpt:
         """
         ph, pw = I1.shape[-2:]
         model = self.model
-        use_autocast = next(model.parameters()).dtype != torch.float32
-        with torch.autocast("cuda", dtype=torch.float16, enabled=use_autocast):
+        md = next(model.parameters()).dtype
+        to_low = md in (torch.float16, torch.bfloat16)
+        if to_low:
+            I0 = I0.to(md) if I0 is not None else None
+            I1 = I1.to(md)
+            I2 = I2.to(md)
+        # With half/bf16 weights we already cast every input to md; autocast
+        # here would force interpolate/grid ops back to fp32, so keep it off.
+        amp_dtype = torch.bfloat16 if md == torch.bfloat16 else torch.float16
+        with torch.autocast("cuda", dtype=amp_dtype, enabled=False):
             if reuse is None:
                 f0 = model.encode(I0)
                 f1 = model.encode(I1)
@@ -205,6 +213,8 @@ class DrbaOpt:
             ts = _calc_drm(t, flow10, flow12, self.linear).float()
             if ts.shape[-2:] != (ph, pw):
                 ts = F.interpolate(ts, size=(ph, pw), mode="bilinear", align_corners=False)
+            if to_low:
+                ts = ts.to(md)
             ten_flow_div, grid = self._grids(ph, pw)
             out = model(I1, I2, ts, ten_flow_div, grid, f1, f2)
             if debug is not None:
@@ -327,8 +337,12 @@ class DrbaFrame:
 
         pad = 64
         ph, pw = math.ceil(h / pad) * pad, math.ceil(w / pad) * pad
+        md = next(self.model.parameters()).dtype
+        to_low = md in (torch.float16, torch.bfloat16)
 
         def _pad(x):
+            if to_low and x.dtype != md:
+                x = x.to(md)
             if (ph, pw) != (h, w):
                 return F.pad(x, (0, pw - w, 0, ph - h), mode="replicate")
             return x

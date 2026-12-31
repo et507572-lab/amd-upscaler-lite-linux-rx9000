@@ -16,7 +16,7 @@ Linux 原生的動畫影片增強工具：**RIFE 補幀 + 2× AI 放大**，PySi
 - **佇列**：單檔或整個資料夾批次、重複偵測、移除選中、清空隊列；完成後自動標 done
 - **10 秒試跑**：驗證超頻穩定性（render 進行中會被拒絕）
 - **預覽**：渲染中每 2 秒在右側顯示最新已渲染畫格（RVE 式）；完成後可另行播放
-- **編碼**：libx265（CPU，預設 superfast CRF18）或 AMF 硬編碼（av1_amf／hevc_amf，實驗性）
+- **編碼**：libx265（CPU，預設 superfast CRF16）或 AMF 硬編碼（av1_amf／hevc_amf，實驗性）
 - **設定保護**：開啟 App 不會重寫 `settings.json`，只有真正改動控件才存檔
 
 ## 系統需求
@@ -62,14 +62,14 @@ rve_lite/
   ffmpeg_utils.py           probe／split／remux_final（bt709 標籤）
   caches.py                 快取路徑／清除
 tests/                      pytest 單元測試（84 passed / 5 skipped）
-更新日誌.md                 版本記錄（最新 v0.8.1）
+更新日誌.md                 版本記錄（最新 v0.9.2）
 還原說明.txt                 還原點與逐步回滾方法
 對比測試記錄.txt             歷次實測數據
 已知問題與失敗實驗.txt        試過而無效的路線
 待辦事項.md                 待辦與已決議事項
 ```
 
-## 預設設定（v0.8.x，`settings.py` 的 DEFAULTS）
+## 預設設定（v0.9.x，`settings.py` 的 DEFAULTS）
 
 > 新安裝（未有 `settings.json`）時用下表值；作者調校後的設定（mp4、不分段、320k、single_pass true）在桌面的 `settings.json`，未入 repo。
 
@@ -79,18 +79,20 @@ tests/                      pytest 單元測試（84 passed / 5 skipped）
 | `interpolate_factor` | 2 | 只支援整數倍 |
 | `upscale_model` | AnimeJaNai HD V3.1 Sharp1 Balanced (ONNX) | 2× 放大，fused NV12 |
 | `resolution_multiplier` | 2.0 | 輸出倍率 |
-| `tiling` / `tilesize` | true / 512 | 分塊（作者設定用 false） |
+| `tiling` / `tilesize` | false / 512 | 分塊（預設關） |
 | `single_pass` | false | 單段模式（只跑補幀＋放大）；作者自己的設定用 true |
 | `engine` | native | 原生管線（另：backend） |
 | `use_migraphx` | true | MIGraphX fp16 放大 |
-| `migx_winograd` | true | Winograd（V3.1 上數值差 ≤0.011） |
+| `debug_timing` | false | true 時 engine 額外 log `[engine][debug]`：各階段 per-frame ms、rife/up 呼叫次數、put/wr_write/enc_wait 等待時間 |
+| `span_nhwc` | true | 自訂 SPAN NHWC HIP kernels（只支援 1280×720；false 或非此解像度自動 fallback MIGX） |
+| `migx_winograd` | false | Winograd（2026-12-30 實測預設關閉較快 11–20%；可設 true 開） |
 | `winograd_find` | true | `MIOPEN_FIND_MODE=NORMAL` |
-| `rife_drba` / `rife_drba_div` | true / 4 | DRBA 1/4 解像度 |
+| `rife_drba` / `rife_drba_div` | true / 2 | DRBA 1/2 解像度 |
 | `edge_aa` | 0.0 | ONNX NV12 路線忽略 |
 | `sharp` | 0 | unsharp mask %（0＝關） |
-| `dedup_mse` / `dedup_mode` | 3 / 只放大 | 重複畫格 |
-| `segment_seconds` | 600 | 5 分鐘分段（0＝不分段；作者設定用 0） |
-| `encoder` | libx265 / superfast / CRF18 / mkv / yuv420p10le / 192k | 音訊、字幕 copy（作者設定用 mp4、320k） |
+| `dedup_mse` / `dedup_mse_rife` / `dedup_mode` | 3 / 1 / 只放大 | 重複畫格：放大與補幀（RIFE）分開門檻，0＝該階段不做 dedup；作者設定用 `兩個`（3／1） |
+| `segment_seconds` | 600 | 10 分鐘分段（0＝不分段；作者設定用 0） |
+| `encoder` | libx265 / superfast / CRF16 / mkv / yuv420p10le / 320k | 音訊、字幕 copy（作者設定用 mp4） |
 | `preview_play` | true | 完成後播放預覽 |
 
 ## 實測效能（prof10：720p→1440p 48fps，479 frames，x265 superfast CRF18）

@@ -380,13 +380,15 @@ def run(man, settings, on_log=print, on_progress=None, stop_flag=None, job_dir=N
     # render kwargs / engine config resolved once (shared by all segments)
     _dedup = _val(s, "dedup_mse", 0)
     _dedup_mse = int(_dedup) if _dedup else 0
+    _dedup_r = _val(s, "dedup_mse_rife", _dedup_mse)
+    _dedup_mse_rife = int(_dedup_r) if _dedup_r else 0
     _dedup_mode = str(_val(s, "dedup_mode", "兩個") or "兩個")
     _dedup_up = _dedup_mode in ("只放大", "兩個")
     _dedup_rife = _dedup_mode in ("只補幀", "兩個")
     use_migraphx = bool(_val(s, "use_migraphx", True))
     migx_tune = str(_val(s, "migx_tune", "default") or "default")
     rife_drba = bool(_val(s, "rife_drba", True))
-    rife_drba_div = int(_val(s, "rife_drba_div", 4) or 4)
+    rife_drba_div = int(_val(s, "rife_drba_div", 2) or 2)
     _ens = bool(_val(s, "ensemble", False))
     up_render = up if res > 1.0 else None
 
@@ -399,10 +401,13 @@ def run(man, settings, on_log=print, on_progress=None, stop_flag=None, job_dir=N
             frame_yield_ms=float(_val(s, "frame_yield_ms", 2.0)),
             edge_aa=float(_val(s, "edge_aa", 0.0)),
             gpu_id=int(float(_val(s, "pytorch_gpu_id", 0))),
+            span_nhwc=bool(_val(s, "span_nhwc", False)),
+            debug_timing=bool(_val(s, "debug_timing", False)),
         )
         engine_key = (
             eng.Engine, init_kwargs["vram_fraction"], init_kwargs["frame_yield_ms"],
-            init_kwargs["edge_aa"], init_kwargs["gpu_id"],
+            init_kwargs["edge_aa"], init_kwargs["gpu_id"], init_kwargs["span_nhwc"],
+            init_kwargs["debug_timing"],
             interp, up_render, _ens, use_migraphx, migx_tune,
             rife_drba, rife_drba_div,
         )
@@ -431,6 +436,7 @@ def run(man, settings, on_log=print, on_progress=None, stop_flag=None, job_dir=N
                 ensemble=_ens,
                 encoder_args=_enc_str(s, inter_qp),
                 dedup_mse=_dedup_mse,
+                dedup_mse_rife=_dedup_mse_rife,
                 dedup_up=_dedup_up,
                 dedup_rife=_dedup_rife,
                 use_migraphx=use_migraphx,
